@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>ScreenHelper</AssemblyName>
+    <RootNamespace>ScreenHelper</RootNamespace>
+    <Version>1.0.1</Version>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.WindowsDesktop.App.WindowsForms" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="..\Ts3Messenger\Services\AppLog.cs" Link="Services\AppLog.cs" />
+    <Compile Include="..\Ts3Messenger\Services\AppSettingsStore.cs" Link="Services\AppSettingsStore.cs" />
+    <Compile Include="..\Ts3Messenger\Services\SessionCookieStore.cs" Link="Services\SessionCookieStore.cs" />
+    <Compile Include="..\Ts3Messenger\Services\OfflineStore.cs" Link="Services\OfflineStore.cs" />
+    <Compile Include="..\Ts3Messenger\Services\OfflinePaths.cs" Link="Services\OfflinePaths.cs" />
+    <Compile Include="..\Ts3Messenger\Services\ScreenWatchService.cs" Link="Services\ScreenWatchService.cs" />
+    <Compile Include="..\Ts3Messenger\Services\ScreenWatchCaptureHelper.cs" Link="Services\ScreenWatchCaptureHelper.cs" />
+    <Compile Include="..\Ts3Messenger\Services\ChatIds.cs" Link="Services\ChatIds.cs" />
+    <Compile Include="..\Ts3Messenger\Models\ScreenCapturePolicy.cs" Link="Models\ScreenCapturePolicy.cs" />
+    <Compile Include="..\Ts3Messenger\Models\ChatModels.cs" Link="Models\ChatModels.cs" />
+    <Compile Include="..\Ts3Messenger\Services\FileSizeFormatter.cs" Link="Services\FileSizeFormatter.cs" />
+    <Compile Include="..\Ts3Messenger\Services\SnapshotTransferHelper.cs" Link="Services\SnapshotTransferHelper.cs" />
+  </ItemGroup>
+</Project>

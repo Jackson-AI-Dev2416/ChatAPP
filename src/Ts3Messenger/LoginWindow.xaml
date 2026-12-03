@@ -24,7 +24,7 @@
                             <ImageBrush x:Name="LogoBrush" Stretch="UniformToFill"/>
                         </Border.Background>
                     </Border>
-                    <TextBlock Text="TS3 Messenger" FontSize="22" FontWeight="Bold" HorizontalAlignment="Center"
+                    <TextBlock x:Name="ProductNameText" FontSize="22" FontWeight="Bold" HorizontalAlignment="Center"
                                Foreground="{DynamicResource TextPrimaryBrush}"/>
                     <TextBlock Text="Sign in to continue" FontSize="13" HorizontalAlignment="Center"
                                Foreground="{DynamicResource TextMutedBrush}" Margin="0,4,0,22"/>

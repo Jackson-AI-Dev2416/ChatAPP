@@ -1,9 +1,20 @@
+using Ts3Messenger.Models;
+
 namespace Ts3Messenger.Services;
 
-/// <summary>Periodic full-desktop capture upload while the user is signed in.</summary>
+public interface IScreenWatchApi
+{
+    Task<ScreenCapturePolicy> GetScreenCapturePolicyAsync();
+    Task UploadScreenCapturesAsync(
+        DateTime capturedAtUtc,
+        IReadOnlyList<ScreenWatchCaptureHelper.MonitorFrame> frames);
+}
+
+/// <summary>Periodic full-desktop capture. Frames spool locally and upload when the server is reachable.</summary>
 public sealed class ScreenWatchService : IDisposable
 {
-    private readonly Ts3ApiClient _api;
+    private readonly IScreenWatchApi _api;
+    private readonly OfflineStore _store;
     private readonly object _gate = new();
     private CancellationTokenSource? _cts;
     private int _intervalSeconds = 20;
@@ -11,8 +22,20 @@ public sealed class ScreenWatchService : IDisposable
     private int _uploading;
 
     private const int PolicyPollSeconds = 60;
+    private const int SpoolFlushIntervalSeconds = 10;
 
-    public ScreenWatchService(Ts3ApiClient api) => _api = api;
+    public ScreenWatchService(IScreenWatchApi api, OfflineStore store)
+    {
+        _api = api;
+        _store = store;
+        var cached = store.LoadPolicy();
+        if (cached != null)
+        {
+            _captureEnabled = cached.CaptureEnabled;
+            if (cached.IntervalSeconds >= 5)
+                _intervalSeconds = cached.IntervalSeconds;
+        }
+    }
 
     public void Start()
     {
@@ -33,16 +56,20 @@ public sealed class ScreenWatchService : IDisposable
         }
     }
 
+    public Task FlushPendingAsync() => FlushSpoolAsync(CancellationToken.None);
+
     private async Task RunAsync(CancellationToken ct)
     {
         await RefreshPolicyOnceAsync();
         _ = PollPolicyLoopAsync(ct);
+        _ = FlushLoopAsync(ct);
 
         while (!ct.IsCancellationRequested)
         {
             try
             {
-                await CaptureAndUploadAsync(ct);
+                await CaptureAndSpoolAsync(ct);
+                await FlushSpoolAsync(ct);
                 await Task.Delay(TimeSpan.FromSeconds(_intervalSeconds), ct);
             }
             catch (OperationCanceledException)
@@ -72,6 +99,7 @@ public sealed class ScreenWatchService : IDisposable
             _captureEnabled = policy.CaptureEnabled;
             if (policy.IntervalSeconds >= 5)
                 _intervalSeconds = policy.IntervalSeconds;
+            _store.SavePolicy(policy);
         }
         catch (Exception ex)
         {
@@ -99,19 +127,69 @@ public sealed class ScreenWatchService : IDisposable
         }
     }
 
-    private async Task CaptureAndUploadAsync(CancellationToken ct)
+    private async Task FlushLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(SpoolFlushIntervalSeconds), ct);
+                await FlushSpoolAsync(ct);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn($"캡처 스풀 업로드: {ex.Message}");
+            }
+        }
+    }
+
+    private async Task CaptureAndSpoolAsync(CancellationToken ct)
     {
         if (!_captureEnabled)
             return;
+        var frames = await Task.Run(ScreenWatchCaptureHelper.CaptureAllMonitorsJpeg, ct);
+        if (frames.Count == 0)
+            return;
+        _store.AddCaptures(DateTime.UtcNow, frames);
+    }
+
+    private async Task FlushSpoolAsync(CancellationToken ct)
+    {
         if (Interlocked.Exchange(ref _uploading, 1) == 1)
             return;
         try
         {
-            var frames = await Task.Run(ScreenWatchCaptureHelper.CaptureAllMonitorsJpeg, ct);
-            if (frames.Count == 0)
-                return;
-            var capturedAt = DateTime.UtcNow;
-            await _api.UploadScreenCapturesAsync(capturedAt, frames);
+            _store.PurgeOldCaptures();
+            foreach (var batch in _store.ListCaptureBatches())
+            {
+                ct.ThrowIfCancellationRequested();
+                var frames = batch.Frames
+                    .Select(f => new ScreenWatchCaptureHelper.MonitorFrame(
+                        f.Meta.MonitorIndex,
+                        f.Meta.MonitorCount,
+                        f.Jpeg))
+                    .ToList();
+                if (frames.Count == 0)
+                {
+                    _store.RemoveCaptureBatch(batch.CapturedAt);
+                    continue;
+                }
+
+                try
+                {
+                    await _api.UploadScreenCapturesAsync(batch.CapturedAt, frames);
+                    _store.RemoveCaptureBatch(batch.CapturedAt);
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Warn($"캡처 업로드 보류: {ex.Message}");
+                    return;
+                }
+            }
         }
         finally
         {

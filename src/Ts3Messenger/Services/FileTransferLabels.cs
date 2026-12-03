@@ -45,11 +45,12 @@ internal static class FileTransferLabels
         var pct = Percent(m);
         return m.FileStatus switch
         {
-            "pending" => "waiting...",
+            "pending" or "queued" => "waiting",
             "accepted" or "in_progress" when !m.IsMine && !senderOnline => "Sender offline",
-            "accepted" or "in_progress" when m.IsMine => $"sending... {pct:0}%",
-            "accepted" or "in_progress" => $"receiving... {pct:0}%",
+            "accepted" or "in_progress" when m.IsMine => $"sending {pct:0}%",
+            "accepted" or "in_progress" => $"receiving {pct:0}%",
             "paused" => $"paused {pct:0}%",
+            "completed" when m.IsMine => "sent",
             "completed" => "received",
             "cancelled" or "rejected" or "expired" => "canceled",
             "failed" when m.FailureReason == FileNotFoundReason => "File not found",

@@ -234,14 +234,51 @@
 
             <Border x:Name="ChatAreaBorder" Grid.Row="1" Background="{DynamicResource SurfaceBrush}">
                 <Grid>
-                    <ScrollViewer x:Name="MessageScroll" Style="{StaticResource ChatMessageScrollViewerStyle}"
-                                  ContextMenuOpening="OnMessageScrollContextMenuOpening"
-                                  ScrollChanged="OnMessageScrollChanged">
-                        <ScrollViewer.Resources>
-                            <Style TargetType="ScrollBar" BasedOn="{StaticResource ChatScrollBar}"/>
-                        </ScrollViewer.Resources>
-                        <ItemsControl x:Name="MessageList" Margin="16,10,14,12"/>
-                    </ScrollViewer>
+                    <controls:ChatMessageListBox x:Name="MessageList"
+                            Margin="0"
+                            Background="Transparent"
+                            BorderThickness="0"
+                            Padding="16,10,14,12"
+                            HorizontalContentAlignment="Stretch"
+                            Focusable="False"
+                            VirtualizingPanel.IsVirtualizing="True"
+                            VirtualizingPanel.VirtualizationMode="Recycling"
+                            VirtualizingPanel.ScrollUnit="Pixel"
+                            ScrollViewer.CanContentScroll="True"
+                            ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                        <controls:ChatMessageListBox.ItemContainerStyle>
+                            <Style TargetType="ListBoxItem">
+                                <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                                <Setter Property="Focusable" Value="False"/>
+                                <Setter Property="Padding" Value="0"/>
+                                <Setter Property="Margin" Value="0"/>
+                                <Setter Property="Background" Value="Transparent"/>
+                                <Setter Property="BorderThickness" Value="0"/>
+                                <Setter Property="Template">
+                                    <Setter.Value>
+                                        <ControlTemplate TargetType="ListBoxItem">
+                                            <ContentPresenter/>
+                                        </ControlTemplate>
+                                    </Setter.Value>
+                                </Setter>
+                            </Style>
+                        </controls:ChatMessageListBox.ItemContainerStyle>
+                        <controls:ChatMessageListBox.Template>
+                            <ControlTemplate TargetType="controls:ChatMessageListBox">
+                                <ScrollViewer x:Name="PART_Scroll"
+                                              Style="{StaticResource ChatMessageScrollViewerStyle}"
+                                              Focusable="False"
+                                              CanContentScroll="True"
+                                              ContextMenuOpening="OnMessageScrollContextMenuOpening"
+                                              ScrollChanged="OnMessageScrollChanged">
+                                    <ScrollViewer.Resources>
+                                        <Style TargetType="ScrollBar" BasedOn="{StaticResource ChatScrollBar}"/>
+                                    </ScrollViewer.Resources>
+                                    <ItemsPresenter Margin="16,10,16,12"/>
+                                </ScrollViewer>
+                            </ControlTemplate>
+                        </controls:ChatMessageListBox.Template>
+                    </controls:ChatMessageListBox>
 
                     <StackPanel x:Name="EmptyStatePanel" HorizontalAlignment="Center" VerticalAlignment="Center">
                         <Border Width="84" Height="84" CornerRadius="42" HorizontalAlignment="Center"
@@ -307,13 +344,13 @@
                                 </Grid.ColumnDefinitions>
                                 <Button x:Name="EmojiButton" Click="OnEmojiPickerToggle" Content="&#xE76E;"
                                         Style="{StaticResource IconButtonStyle}" FontSize="18"
-                                        VerticalAlignment="Bottom" ToolTip="Emoji"/>
+                                        VerticalAlignment="Center" ToolTip="Emoji"/>
                                 <Grid Grid.Column="1">
                                     <ewpf:RichTextBox x:Name="ComposeBox"
                                              Style="{StaticResource ComposeRichTextBoxStyle}"
                                              AcceptsReturn="True"
                                              AcceptsTab="False"
-                                             VerticalAlignment="Center"
+                                             VerticalAlignment="Stretch"
                                              VerticalScrollBarVisibility="Auto"
                                              MinHeight="34"
                                              MaxHeight="140"
@@ -325,19 +362,19 @@
                                         </ewpf:RichTextBox.Resources>
                                     </ewpf:RichTextBox>
                                     <TextBlock x:Name="ComposePlaceholder" Text="Write a message…" FontSize="14"
-                                               Foreground="{DynamicResource TextSubtleBrush}" Margin="10,0,0,0"
+                                               Foreground="{DynamicResource TextSubtleBrush}" Margin="10,4,0,4"
                                                VerticalAlignment="Center" IsHitTestVisible="False"/>
                                 </Grid>
                                 <Button x:Name="SnapshotButton" Grid.Column="2" Click="OnSnapshotButtonClick"
                                         Content="&#xE722;" Style="{StaticResource IconButtonStyle}" FontSize="17"
-                                        VerticalAlignment="Bottom" ToolTip="Snapshot"/>
+                                        VerticalAlignment="Center" ToolTip="Snapshot"/>
                                 <Button x:Name="PlusButton" Grid.Column="3" Click="OnPlusButtonClick"
                                         Content="&#xE723;" Style="{StaticResource IconButtonStyle}" FontSize="17"
-                                        VerticalAlignment="Bottom" ToolTip="Attach file or folder"/>
+                                        VerticalAlignment="Center" ToolTip="Attach file or folder"/>
                             </Grid>
                         </Border>
                         <Button Grid.Column="1" Click="OnSend" Content="&#xE724;" Margin="8,0,0,0"
-                                Style="{StaticResource SendButtonStyle}" VerticalAlignment="Bottom"
+                                Style="{StaticResource SendButtonStyle}" VerticalAlignment="Center"
                                 ToolTip="Send (Enter)"/>
                         <Popup x:Name="EmojiPopup" PlacementTarget="{Binding ElementName=EmojiButton}"
                                Placement="Top" StaysOpen="False" AllowsTransparency="True" VerticalOffset="-6">

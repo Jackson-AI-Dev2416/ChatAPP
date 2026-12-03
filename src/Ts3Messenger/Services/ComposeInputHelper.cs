@@ -1,6 +1,7 @@
 using System.Text;
 using System.Windows.Controls;
 using System.Windows.Documents;
+using System.Windows.Input;
 
 namespace Ts3Messenger.Services;
 
@@ -56,6 +57,35 @@ internal static class ComposeInputHelper
         var p = new Paragraph();
         p.Inlines.Add(new Run(text));
         box.Document.Blocks.Add(p);
+    }
+
+    /// <summary>Inserts a new paragraph boundary (not a LineBreak inline) so Korean IME anchors on the next line.</summary>
+    public static void InsertLineBreak(RichTextBox box)
+    {
+        var caret = box.CaretPosition;
+        var para = caret.Paragraph;
+        if (para == null)
+        {
+            if (box.Document.Blocks.LastBlock is Paragraph last)
+                para = last;
+            else
+            {
+                para = new Paragraph();
+                box.Document.Blocks.Add(para);
+            }
+        }
+
+        var tail = new TextRange(caret, para.ContentEnd);
+        var tailText = tail.Text;
+        tail.Text = string.Empty;
+        var next = new Paragraph();
+        if (!string.IsNullOrEmpty(tailText))
+            next.Inlines.Add(new Run(tailText));
+        box.Document.Blocks.InsertAfter(para, next);
+        box.CaretPosition = next.ContentStart;
+        box.Focus();
+        InputMethod.SetIsInputMethodEnabled(box, false);
+        InputMethod.SetIsInputMethodEnabled(box, true);
     }
 
     private static void AppendBlock(StringBuilder sb, Block block)

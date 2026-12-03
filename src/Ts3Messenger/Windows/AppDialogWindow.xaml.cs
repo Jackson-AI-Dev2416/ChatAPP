@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -9,6 +10,20 @@ public partial class AppDialogWindow : Window
 {
     private MessageBoxResult _result;
     private readonly MessageBoxResult _escapeResult;
+    private bool _mandatoryDismissed;
+
+    public AppDialogWindow(string message, string title, string actionText)
+    {
+        InitializeComponent();
+        Title = title;
+        TitleText.Text = title;
+        MessageText.Text = message;
+        ApplyIcon(MessageBoxImage.Information);
+        _escapeResult = MessageBoxResult.OK;
+        _result = MessageBoxResult.None;
+        AddButton(actionText, MessageBoxResult.OK, primary: true);
+        Closing += OnMandatoryClosing;
+    }
 
     public AppDialogWindow(string message, string title, MessageBoxButton buttons, MessageBoxImage image)
     {
@@ -91,6 +106,7 @@ public partial class AppDialogWindow : Window
         button.SetResourceReference(StyleProperty, styleKey);
         button.Click += (_, _) =>
         {
+            _mandatoryDismissed = true;
             _result = result;
             Close();
         };
@@ -103,6 +119,12 @@ public partial class AppDialogWindow : Window
     {
         if (e.ButtonState == MouseButtonState.Pressed)
             DragMove();
+    }
+
+    private void OnMandatoryClosing(object? sender, CancelEventArgs e)
+    {
+        if (_result == MessageBoxResult.None && !_mandatoryDismissed)
+            e.Cancel = true;
     }
 }
 
@@ -130,5 +152,31 @@ public static class AppDialog
             dialog.WindowStartupLocation = WindowStartupLocation.CenterScreen;
         dialog.ShowDialog();
         return dialog.Result;
+    }
+
+  /// <summary>Single action button; user cannot dismiss without clicking it.</summary>
+    public static void ShowMandatory(string message, string title, string actionText)
+    {
+        var app = Application.Current;
+        if (app == null)
+        {
+            MessageBox.Show(message, title, MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        if (!app.Dispatcher.CheckAccess())
+        {
+            app.Dispatcher.Invoke(() => ShowMandatory(message, title, actionText));
+            return;
+        }
+
+        var dialog = new AppDialogWindow(message, title, actionText);
+        var owner = app.Windows.OfType<Window>().FirstOrDefault(w => w.IsActive && w != dialog)
+                    ?? app.Windows.OfType<Window>().FirstOrDefault(w => w.IsVisible && w != dialog);
+        if (owner != null)
+            dialog.Owner = owner;
+        else
+            dialog.WindowStartupLocation = WindowStartupLocation.CenterScreen;
+        dialog.ShowDialog();
     }
 }

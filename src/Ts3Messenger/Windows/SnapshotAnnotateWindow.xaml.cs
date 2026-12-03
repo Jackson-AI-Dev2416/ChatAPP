@@ -43,9 +43,15 @@ public partial class SnapshotAnnotateWindow : Window
         _bitmap = ScreenCaptureService.TryLoadImage(_sourcePath);
         if (_bitmap == null)
         {
-            AppDialog.Show("Could not load the snapshot.", Title, MessageBoxButton.OK, MessageBoxImage.Warning);
-            DialogResult = false;
-            Close();
+            Dispatcher.BeginInvoke(() =>
+            {
+                AppDialog.Show("Could not load the snapshot.", Title, MessageBoxButton.OK, MessageBoxImage.Warning);
+                if (IsLoaded)
+                {
+                    DialogResult = false;
+                    Close();
+                }
+            }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
             return;
         }
 

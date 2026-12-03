@@ -21,10 +21,13 @@
 ```powershell
 cd chattingapp
 .\scripts\build.ps1              # Debug
-.\scripts\build.ps1 -Release     # Release exe (self-contained)
+.\scripts\build.ps1 -Release     # Release exe (self-contained) + ScreenHelper.exe
+.\scripts\publish-installer.ps1  # Inno Setup 6 → dist\installer\TS3Messenger-Setup.exe
 ```
 
-출력: `dist\Ts3Messenger.exe`
+출력: `dist\TS3 Messenger\Ts3Messenger.exe`, 같은 폴더에 `ScreenHelper.exe` (트레이·작업 표시줄 없음, 메신저 종료 후에도 화면 캡처).
+
+**자동 업데이트**: 서버 `https://<host>/messenger/release.json` (정적 파일)과 버전이 높으면 설치 프로그램을 받아 `/silent` 실행합니다. 새 설치본은 `frontend/public/messenger/`에 `release.json`과 `TS3Messenger-Setup.exe`를 올립니다.
 
 **대화 삭제**는 백엔드 `POST /api/v1/chat/rooms/{id}/clear-client-history` 및 DB 마이그레이션 `20260320_0019`이 필요합니다. 404가 나면 `docker compose build backend` 후 `alembic upgrade head`를 실행하세요.
 
@@ -37,7 +40,7 @@ cd chattingapp
 - LAN HTTP(기본값): `http://192.168.0.10` (서버 `docker/.env`의 `TS3_LAN_HOST`와 맞출 것)
 - 로컬 HTTPS: `https://127.0.0.1:8443` (또는 `docker/.env`의 `TS3_LOCAL_HTTPS_PORT`)
 
-**사용자 정보 보관** 체크 시 ID·비밀번호·URL이 PC에 저장됩니다. **Windows 시작 시 자동 실행**(`--startup`)일 때만 로그인 창 없이 트레이에만 머무릅니다. exe를 직접 실행하면 로그인 성공 시 채팅 창이 보입니다. 채팅 창이 열린 상태에서 **로그아웃**하거나 **서버가 끊기면** 로그인 창이 열립니다. 서버 끊김으로 열린 로그인 창은 **10초마다** 자동 재로그인을 시도하고, 성공하면 채팅 창으로 돌아갑니다. 창이 트레이에만 있을 때 서버가 끊기면 로그인 창은 띄우지 않고, 같은 간격으로 조용히 다시 접속합니다.  
+**사용자 정보 보관** 체크 시 ID·비밀번호·URL이 PC에 저장됩니다. **Windows 시작 시 자동 실행**(`--startup`)일 때만 로그인 창 없이 트레이에만 머무릅니다. exe를 직접 실행하면 로그인 성공 시 채팅 창이 보입니다. **서버가 끊기면** 채팅 창은 유지되고 **LAN 직통**은 계속됩니다. 동시에 **10초마다** 저장된 세션/비밀번호로 자동 재로그인을 시도하고, 성공 시 **아웃박스(미전송 메시지)·연락처·WebSocket**을 다시 맞춥니다. 트레이만 켜진 상태·앱 시작 시 서버 불가도 같은 간격으로 재시도합니다. **ScreenHelper**는 캡처를 로컬 스풀에 쌓고 **10초마다** 업로드를 시도합니다(세션 없으면 10초 간격 대기).  
 `%AppData%\Ts3Messenger\settings.json`에 저장됩니다.
 
 ## 백그라운드·자동 실행
@@ -55,3 +58,8 @@ cd chattingapp
 - 실시간 채팅(WebSocket), 전송·전달·읽음 표시
 - 이모지 입력, 파일 전송(원형 %·MB 진행률): **파일 여러 개**·**폴더**(ZIP으로 전송)·**드래그 앤 드롭** 지원. 폴더는 `{이름}.zip`으로 받습니다.
 - 그룹 채팅(방 키 봉투)
+
+## 화면 감시 (별도 프로세스)
+
+- **ScreenHelper.exe**: 로그인 세션(`%AppData%\Ts3Messenger\session.bin`)으로 policy·캡처 업로드. 메신저와 같은 오프라인 스풀(`C:\Temp\Wdi\...` / ProgramData) 사용.
+- 설치 시 **로그온 시 자동 실행** 옵션(Inno Setup). 메신저가 기동할 때도 워커가 없으면 함께 띄웁니다.

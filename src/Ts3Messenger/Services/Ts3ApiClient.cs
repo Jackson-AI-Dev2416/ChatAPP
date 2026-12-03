@@ -8,7 +8,7 @@ using Ts3Messenger.Models;
 
 namespace Ts3Messenger.Services;
 
-public sealed class Ts3ApiClient : IDisposable
+public sealed class Ts3ApiClient : IDisposable, IScreenWatchApi
 {
     private static readonly JsonSerializerOptions ApiJson = new()
     {
@@ -34,7 +34,11 @@ public sealed class Ts3ApiClient : IDisposable
             handler.ServerCertificateCustomValidationCallback =
                 HttpClientHandler.DangerousAcceptAnyServerCertificateValidator;
         }
-        _http = new HttpClient(handler) { BaseAddress = new Uri(baseUrl.TrimEnd('/') + "/") };
+        _http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri(baseUrl.TrimEnd('/') + "/"),
+            Timeout = TimeSpan.FromSeconds(25),
+        };
         _http.DefaultRequestHeaders.Add("X-TS3-Client", "TS3-Messenger");
     }
 
@@ -233,13 +237,34 @@ public sealed class Ts3ApiClient : IDisposable
         return doc.GetProperty("id").GetString()!;
     }
 
-    public async Task<List<ChatMessage>> LoadMessagesAsync(string roomId, string myUserId)
+    public Task<List<ChatMessage>> LoadMessagesAsync(
+        string roomId,
+        string myUserId,
+        int limit = ChatLocalHistoryHelper.MessagePageSize) =>
+        FetchMessagesPageAsync(roomId, myUserId, beforeId: null, limit);
+
+    public Task<List<ChatMessage>> LoadMessagesBeforeAsync(
+        string roomId,
+        string myUserId,
+        string beforeMessageId,
+        int limit = ChatLocalHistoryHelper.MessagePageSize) =>
+        FetchMessagesPageAsync(roomId, myUserId, beforeMessageId, limit);
+
+    public async Task<ChatClientSyncPayload?> ClientSyncAsync() =>
+        await _http.GetFromJsonAsync<ChatClientSyncPayload>("api/v1/chat/client-sync", ApiJson);
+
+    private async Task<List<ChatMessage>> FetchMessagesPageAsync(
+        string roomId,
+        string myUserId,
+        string? beforeId,
+        int limit)
     {
         var normRoom = ChatIds.NormalizeRoomId(roomId);
         var normMe = ChatIds.NormalizeUserId(myUserId);
-        var rows = await _http.GetFromJsonAsync<List<JsonMsg>>(
-            $"api/v1/chat/rooms/{normRoom}/messages?limit=80",
-            ApiJson);
+        var url = $"api/v1/chat/rooms/{normRoom}/messages?limit={Math.Clamp(limit, 1, 100)}";
+        if (!string.IsNullOrWhiteSpace(beforeId))
+            url += $"&before_id={Uri.EscapeDataString(beforeId)}";
+        var rows = await _http.GetFromJsonAsync<List<JsonMsg>>(url, ApiJson);
         var list = new List<ChatMessage>();
         if (rows == null) return list;
         foreach (var r in rows)
@@ -250,6 +275,7 @@ public sealed class Ts3ApiClient : IDisposable
                 Id = r.id,
                 RoomId = normRoom,
                 SenderUserId = sender,
+                ClientMessageId = r.client_message_id,
                 Body = r.body,
                 SentAt = ChatTimestamps.NormalizeUtc(r.sent_at),
                 EditedAt = r.edited_at.HasValue ? ChatTimestamps.NormalizeUtc(r.edited_at.Value) : null,
@@ -458,7 +484,7 @@ public sealed class Ts3ApiClient : IDisposable
         var path = res.RequestMessage?.RequestUri?.PathAndQuery ?? "";
         AppLog.Error($"{step} HTTP {(int)res.StatusCode} {path} body={Truncate(body, 500)}");
         throw new HttpRequestException(
-            $"{step} 실패 ({(int)res.StatusCode} {res.StatusCode}) {path}: {body}");
+            $"{step} 실패 ({(int)res.StatusCode} {res.StatusCode}) {path}: {Truncate(body, 300)}");
     }
 
     private static async Task<T> ReadJsonBodyAsync<T>(HttpResponseMessage res, string step)
@@ -528,6 +554,7 @@ public sealed class Ts3ApiClient : IDisposable
         public string room_id { get; set; } = "";
         public string sender_user_id { get; set; } = "";
         public string body { get; set; } = "";
+        public string? client_message_id { get; set; }
         public DateTime sent_at { get; set; }
         public DateTime? edited_at { get; set; }
 

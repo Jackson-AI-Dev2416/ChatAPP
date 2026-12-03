@@ -13,22 +13,47 @@ public sealed class ChatWebSocketClient : IAsyncDisposable
     private string? _cookieHeader;
     private int _reconnecting;
     private int _failedReconnects;
+    private int _serverLostRaised;
     private bool _disposed;
 
     public event Action<JsonElement>? OnEvent;
     public event Action? OnReconnected;
     public event Action? OnServerLost;
 
-    private const int MaxReconnectFailures = 4;
+    private const int OfflineNotifyAfterFailures = 3;
 
     public bool IsConnected => _ws is { State: WebSocketState.Open };
+
+    public void SetCookieHeader(string cookieHeader) => _cookieHeader = cookieHeader;
+
+    /// <summary>Drop the socket so <see cref="ReconnectLoop"/> retries with the current cookie header.</summary>
+    public void RequestReconnect()
+    {
+        try
+        {
+            _ws?.Abort();
+        }
+        catch
+        {
+            // ignore
+        }
+    }
 
     public async Task ConnectAsync(Uri wsUri, string cookieHeader)
     {
         _uri = wsUri;
         _cookieHeader = cookieHeader;
         _cts = new CancellationTokenSource();
-        await ConnectOnceAsync();
+        try
+        {
+            await ConnectOnceAsync();
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"채팅 WebSocket 첫 연결 실패: {ex.Message}");
+            if (Interlocked.Exchange(ref _serverLostRaised, 1) == 0)
+                OnServerLost?.Invoke();
+        }
         _ = Task.Run(ReconnectLoop);
     }
 
@@ -44,6 +69,7 @@ public sealed class ChatWebSocketClient : IAsyncDisposable
                 if (IsConnected)
                 {
                     _failedReconnects = 0;
+                    Interlocked.Exchange(ref _serverLostRaised, 0);
                     continue;
                 }
                 if (Interlocked.Exchange(ref _reconnecting, 1) == 1)
@@ -53,17 +79,17 @@ public sealed class ChatWebSocketClient : IAsyncDisposable
                     AppLog.Info("채팅 WebSocket 재연결 시도");
                     await ConnectOnceAsync();
                     _failedReconnects = 0;
+                    Interlocked.Exchange(ref _serverLostRaised, 0);
                     OnReconnected?.Invoke();
                 }
                 catch (Exception ex)
                 {
                     AppLog.Warn($"WebSocket 재연결 실패: {ex.Message}");
                     _failedReconnects++;
-                    if (_failedReconnects >= MaxReconnectFailures)
+                    if (_failedReconnects >= OfflineNotifyAfterFailures
+                        && Interlocked.Exchange(ref _serverLostRaised, 1) == 0)
                     {
-                        _disposed = true;
                         OnServerLost?.Invoke();
-                        return;
                     }
                 }
                 finally
@@ -161,15 +187,30 @@ public sealed class ChatWebSocketClient : IAsyncDisposable
     public async Task MarkDeliveredAsync(string roomId, string messageId) =>
         await SendAsync(new { type = "delivered", room_id = roomId, message_id = messageId });
 
-    public Task<bool> SendFilePunchAsync(string roomId, string transferId, string host, int port) =>
-        SendAsync(new
+    public Task<bool> SendFilePunchAsync(string roomId, string transferId, string host, int port, string? targetUserId = null)
+    {
+        if (string.IsNullOrWhiteSpace(targetUserId))
+        {
+            return SendAsync(new
+            {
+                type = "file_punch",
+                room_id = roomId,
+                transfer_id = transferId,
+                host,
+                port,
+            });
+        }
+
+        return SendAsync(new
         {
             type = "file_punch",
             room_id = roomId,
             transfer_id = transferId,
             host,
             port,
+            target_user_id = ChatIds.NormalizeUserId(targetUserId),
         });
+    }
 
     public Task<bool> RequestFilePunchAsync(string roomId, string transferId) =>
         SendAsync(new { type = "file_punch_request", room_id = roomId, transfer_id = transferId });

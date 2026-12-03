@@ -10,6 +10,8 @@ public partial class LoginWindow : Window
     public LoginWindow()
     {
         InitializeComponent();
+        ProductNameText.Text = AppVersion.ProductTitle;
+        Title = $"{AppVersion.ProductTitle} — Sign in";
         AppIcon.ApplyToWindow(this);
         LogoBrush.ImageSource = AppIcon.Icon;
         UpdateThemeGlyph();

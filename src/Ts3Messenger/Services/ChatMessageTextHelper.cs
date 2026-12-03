@@ -18,14 +18,120 @@ public static class ChatMessageTextHelper
 
     private static FontFamily UiFont => ThemeService.AppFont;
 
+    private const int MaxVisualChars = 12000;
+
     public static FrameworkElement CreateMessageContent(
         string? plainText, bool forChatHistory = true, bool ownMessage = false)
     {
         var text = ComposeInputHelper.NormalizeNewlines(plainText ?? "");
+        if (text.Length > MaxVisualChars)
+            text = text[..MaxVisualChars] + "…";
         var emojiOnly = forChatHistory && ChatEmojiHelper.IsEmojiOnlyMessage(text);
         var fontSize = emojiOnly ? AppTypography.BubbleEmojiOnly : AppTypography.BubbleText;
-        var lineHeight = fontSize * 1.4;
-        return new SelectableMessageText(text, fontSize, lineHeight, ownMessage);
+        if (emojiOnly)
+            return CreateEmojiText(text, fontSize);
+        if (UrlPattern.IsMatch(text))
+            return CreateLinkedText(text, fontSize, ownMessage);
+
+        var box = new TextBox
+        {
+            Text = text.Length == 0 ? " " : text,
+            IsReadOnly = true,
+            IsReadOnlyCaretVisible = false,
+            BorderThickness = new Thickness(0),
+            Background = Brushes.Transparent,
+            Padding = new Thickness(0),
+            Margin = new Thickness(0),
+            FontFamily = UiFont,
+            FontSize = fontSize,
+            TextWrapping = TextWrapping.Wrap,
+            AcceptsReturn = true,
+            IsUndoEnabled = false,
+            Focusable = true,
+            IsTabStop = false,
+            Cursor = Cursors.IBeam,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+        };
+        SpellCheck.SetIsEnabled(box, false);
+        box.SetResourceReference(
+            TextBox.ForegroundProperty,
+            ownMessage ? "BubbleMineTextBrush" : "BubbleTheirsTextBrush");
+        box.PreviewMouseWheel += (_, e) =>
+        {
+            var scroll = FindParentScrollViewer(box);
+            if (scroll == null)
+                return;
+            e.Handled = true;
+            scroll.ScrollToVerticalOffset(scroll.VerticalOffset - e.Delta);
+        };
+        return box;
+    }
+
+    private static FrameworkElement CreateEmojiText(string text, double fontSize)
+    {
+        var emoji = new Emoji.Wpf.TextBlock
+        {
+            Text = text,
+            FontFamily = UiFont,
+            FontSize = fontSize,
+            TextWrapping = TextWrapping.Wrap,
+            Foreground = Brushes.Black,
+        };
+        emoji.PreviewMouseWheel += (_, e) =>
+        {
+            var scroll = FindParentScrollViewer(emoji);
+            if (scroll == null)
+                return;
+            e.Handled = true;
+            scroll.ScrollToVerticalOffset(scroll.VerticalOffset - e.Delta);
+        };
+        return emoji;
+    }
+
+    private static FrameworkElement CreateLinkedText(string text, double fontSize, bool ownMessage)
+    {
+        var block = new TextBlock
+        {
+            FontFamily = UiFont,
+            FontSize = fontSize,
+            TextWrapping = TextWrapping.Wrap,
+        };
+        block.SetResourceReference(
+            TextBlock.ForegroundProperty,
+            ownMessage ? "BubbleMineTextBrush" : "BubbleTheirsTextBrush");
+        var lines = text.Split('\n');
+        for (var i = 0; i < lines.Length; i++)
+        {
+            if (lines[i].Length == 0)
+                block.Inlines.Add(new Run(" "));
+            else
+                AppendLinkedRuns(block.Inlines, lines[i], ownMessage);
+            if (i < lines.Length - 1)
+                block.Inlines.Add(new LineBreak());
+        }
+
+        block.PreviewMouseWheel += (_, e) =>
+        {
+            var scroll = FindParentScrollViewer(block);
+            if (scroll == null)
+                return;
+            e.Handled = true;
+            scroll.ScrollToVerticalOffset(scroll.VerticalOffset - e.Delta);
+        };
+        return block;
+    }
+
+    private static ScrollViewer? FindParentScrollViewer(DependencyObject start)
+    {
+        for (DependencyObject? node = start; node != null; node = VisualTreeHelper.GetParent(node))
+        {
+            if (node is ScrollViewer scroll)
+                return scroll;
+        }
+
+        return null;
     }
 
     public static string? FindSelectedText(DependencyObject root)
@@ -34,6 +140,8 @@ public static class ChatMessageTextHelper
         for (var i = 0; i < count; i++)
         {
             var child = VisualTreeHelper.GetChild(root, i);
+            if (child is TextBox editor && editor.SelectionLength > 0)
+                return editor.SelectedText;
             if (child is SelectableMessageText box && !box.Selection.IsEmpty)
                 return box.Selection.Text;
             var nested = FindSelectedText(child);

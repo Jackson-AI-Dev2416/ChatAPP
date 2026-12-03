@@ -13,6 +13,8 @@ public partial class FileFolderPickerWindow : Window
     private bool _syncingFileName;
     private int _syncGeneration;
     private DispatcherTimer? _selectionRetryTimer;
+    private readonly List<string> _cachedSelectionPaths = new();
+    private string? _cachedCurrentDirectory;
 
     public IReadOnlyList<string> SelectedPaths { get; private set; } = Array.Empty<string>();
 
@@ -36,7 +38,14 @@ public partial class FileFolderPickerWindow : Window
             else
                 browser.Navigate(ShellObject.FromParsingName(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)));
             browser.SelectionChanged += (_, _) => ScheduleSyncFileNameFromSelection();
+            browser.NavigationComplete += (_, _) => RefreshCurrentDirectoryCache();
+            RefreshCurrentDirectoryCache();
         }, DispatcherPriority.Loaded);
+    }
+
+    private void RefreshCurrentDirectoryCache()
+    {
+        _cachedCurrentDirectory = TryGetCurrentDirectoryPath();
     }
 
     private void ScheduleSyncFileNameFromSelection()
@@ -70,13 +79,25 @@ public partial class FileFolderPickerWindow : Window
         if (generation != _syncGeneration || _syncingFileName)
             return;
 
+        RefreshCurrentDirectoryCache();
+        var currentDirectory = _cachedCurrentDirectory;
+
         var names = new List<string>();
+        _cachedSelectionPaths.Clear();
         foreach (ShellObject item in EnumerateSelectedItems())
         {
             var label = GetSelectionLabel(item);
             if (!string.IsNullOrWhiteSpace(label))
                 names.Add(label);
+
+            var path = ResolveItemPath(item, currentDirectory);
+            if (path != null
+                && !_cachedSelectionPaths.Contains(path, StringComparer.OrdinalIgnoreCase))
+                _cachedSelectionPaths.Add(path);
         }
+
+        if (names.Count == 0 && !force)
+            return;
 
         var text = names.Count == 0 ? string.Empty : string.Join("; ", names);
         if (!force && FileNameBox.Text == text)
@@ -119,7 +140,6 @@ public partial class FileFolderPickerWindow : Window
 
     private void OnSelectClick(object sender, RoutedEventArgs e)
     {
-        SyncFileNameFromSelection(_syncGeneration, force: true);
         var paths = CollectPaths();
         if (paths.Count == 0)
         {
@@ -137,31 +157,60 @@ public partial class FileFolderPickerWindow : Window
     {
         var paths = new List<string>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var currentDirectory = TryGetCurrentDirectoryPath();
+        var currentDirectory = TryGetCurrentDirectoryPath() ?? _cachedCurrentDirectory;
 
-        foreach (var item in EnumerateSelectedItems())
+        void AddPath(string? path)
         {
-            var path = ShellItemPath.TryGetFileSystemPath(item);
             if (path != null && seen.Add(path))
                 paths.Add(path);
         }
+
+        foreach (var item in EnumerateSelectedItems())
+            AddPath(ResolveItemPath(item, currentDirectory));
+
+        if (paths.Count > 0)
+            return paths;
+
+        foreach (var path in _cachedSelectionPaths)
+            AddPath(path);
 
         if (paths.Count > 0)
             return paths;
 
         foreach (var raw in ParseManualPaths(FileNameBox.Text, currentDirectory))
-        {
-            if (seen.Add(raw))
-                paths.Add(raw);
-        }
+            AddPath(raw);
 
         return paths;
+    }
+
+    private static string? ResolveItemPath(ShellObject item, string? currentDirectory)
+    {
+        var path = ShellItemPath.TryGetFileSystemPath(item);
+        if (!string.IsNullOrWhiteSpace(path))
+            return path;
+
+        var name = item.Name;
+        if (string.IsNullOrWhiteSpace(name))
+            return null;
+
+        return ResolveExistingPath(name, currentDirectory);
     }
 
     private string? TryGetCurrentDirectoryPath()
     {
         var location = ExplorerBrowserHost.ExplorerBrowserControl?.NavigationLog.CurrentLocation;
-        return location == null ? null : ShellItemPath.TryGetFileSystemPath(location);
+        if (location == null)
+            return null;
+
+        var path = ShellItemPath.TryGetFileSystemPath(location);
+        if (!string.IsNullOrWhiteSpace(path))
+            return path;
+
+        var parsing = location.ParsingName;
+        if (!string.IsNullOrWhiteSpace(parsing) && Directory.Exists(parsing))
+            return Path.GetFullPath(parsing);
+
+        return null;
     }
 
     private static IEnumerable<string> ParseManualPaths(string text, string? currentDirectory)

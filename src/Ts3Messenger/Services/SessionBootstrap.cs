@@ -36,8 +36,11 @@ public static class SessionBootstrap
         if (string.IsNullOrWhiteSpace(baseUrl))
             return (SignInAttemptResult.NoCredentials, null);
 
+        var usingExplicitCredentials =
+            !string.IsNullOrWhiteSpace(loginId) || !string.IsNullOrWhiteSpace(password);
         var saved = SessionCookieStore.Load();
-        if (saved != null
+        if (!usingExplicitCredentials
+            && saved != null
             && !string.IsNullOrWhiteSpace(saved.SessionCookie)
             && Uri.TryCreate(saved.ServerBaseUrl, UriKind.Absolute, out var savedUri)
             && string.Equals(

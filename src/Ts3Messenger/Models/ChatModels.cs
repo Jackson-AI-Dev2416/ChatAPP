@@ -49,6 +49,7 @@ public sealed class ChatMessage
     public string Id { get; set; } = "";
     public string RoomId { get; set; } = "";
     public string SenderUserId { get; set; } = "";
+    public string? ClientMessageId { get; set; }
     public string Body { get; set; } = "";
     public DateTime SentAt { get; set; }
     public DateTime? EditedAt { get; set; }

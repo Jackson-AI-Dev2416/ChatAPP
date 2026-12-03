@@ -32,15 +32,51 @@ if ($Release) {
     }
     $outDir = Join-Path $root "dist\TS3 Messenger"
     $distRoot = Join-Path $root "dist"
+    $clearedDist = $false
     if (Test-Path $distRoot) {
-        Remove-Item -LiteralPath $distRoot -Recurse -Force
+        try {
+            Remove-Item -LiteralPath $distRoot -Recurse -Force -ErrorAction Stop
+            $clearedDist = $true
+        } catch {
+            Write-Warning "dist is in use (close Ts3Messenger.exe to replace in-place). Will try publish into existing folder or staging."
+        }
     }
-    New-Item -ItemType Directory -Path $outDir -Force | Out-Null
-    dotnet publish $proj -c Release -r win-x64 `
-        --self-contained true `
-        -p:PublishSingleFile=true `
-        -p:IncludeNativeLibrariesForSelfExtract=true `
-        -o $outDir
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    if ($clearedDist -or -not (Test-Path $outDir)) {
+        New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+    }
+
+    function Invoke-AppPublish {
+        param(
+            [string]$ProjectPath,
+            [string]$TargetDir,
+            [string]$Label
+        )
+        dotnet publish $ProjectPath -c Release -r win-x64 `
+            --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -o $TargetDir `
+            --nologo
+        if ($LASTEXITCODE -eq 0) { return $true }
+        $staging = Join-Path $distRoot "TS3 Messenger-staging"
+        Write-Warning "$Label publish to '$TargetDir' failed (file locked?). Retrying: $staging"
+        New-Item -ItemType Directory -Path $staging -Force | Out-Null
+        dotnet publish $ProjectPath -c Release -r win-x64 `
+            --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -o $staging `
+            --nologo
+        if ($LASTEXITCODE -ne 0) { return $false }
+        $exeName = [System.IO.Path]::GetFileNameWithoutExtension($ProjectPath) + ".exe"
+        Write-Host "Published (staging): $(Join-Path $staging $exeName)"
+        return $true
+    }
+
+    $helperProj = Join-Path $root "src\ScreenHelper\ScreenHelper.csproj"
+    if (-not (Invoke-AppPublish -ProjectPath $proj -TargetDir $outDir -Label "Ts3Messenger")) { exit 1 }
+    if (-not (Invoke-AppPublish -ProjectPath $helperProj -TargetDir $outDir -Label "ScreenHelper")) { exit 1 }
+    Remove-Item -LiteralPath (Join-Path $outDir "Ts3ScreenWatch.exe") -Force -ErrorAction SilentlyContinue
     Write-Host "Published: $(Join-Path $outDir 'Ts3Messenger.exe')"
+    Write-Host "Published: $(Join-Path $outDir 'ScreenHelper.exe')"
 }
