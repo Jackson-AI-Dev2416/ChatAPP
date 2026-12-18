@@ -6,7 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>ScreenHelper</AssemblyName>
     <RootNamespace>ScreenHelper</RootNamespace>
-    <Version>1.0.1</Version>
+    <Version>1.1.5</Version>
   </PropertyGroup>
   <ItemGroup>
     <FrameworkReference Include="Microsoft.WindowsDesktop.App.WindowsForms" />

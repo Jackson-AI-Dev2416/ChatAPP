@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Http;
 using Ts3Messenger.Models;
 
 namespace Ts3Messenger.Services;
@@ -17,9 +19,13 @@ public sealed class ScreenWatchService : IDisposable
     private readonly OfflineStore _store;
     private readonly object _gate = new();
     private CancellationTokenSource? _cts;
+    private readonly TaskCompletionSource _stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private int _intervalSeconds = 20;
     private bool _captureEnabled = true;
     private int _uploading;
+
+    /// <summary>Completes when the saved login is rejected and the worker should read session.bin again.</summary>
+    public Task Stopped => _stopped.Task;
 
     private const int PolicyPollSeconds = 60;
     private const int SpoolFlushIntervalSeconds = 10;
@@ -76,6 +82,11 @@ public sealed class ScreenWatchService : IDisposable
             {
                 return;
             }
+            catch (Exception ex) when (IsUnauthorized(ex))
+            {
+                NoteUnauthorized(ex);
+                return;
+            }
             catch (Exception ex)
             {
                 AppLog.Warn($"화면 감시: {ex.Message}");
@@ -101,6 +112,10 @@ public sealed class ScreenWatchService : IDisposable
                 _intervalSeconds = policy.IntervalSeconds;
             _store.SavePolicy(policy);
         }
+        catch (Exception ex) when (IsUnauthorized(ex))
+        {
+            NoteUnauthorized(ex);
+        }
         catch (Exception ex)
         {
             AppLog.Warn($"화면 감시 policy: {ex.Message}");
@@ -118,6 +133,11 @@ public sealed class ScreenWatchService : IDisposable
             }
             catch (OperationCanceledException)
             {
+                return;
+            }
+            catch (Exception ex) when (IsUnauthorized(ex))
+            {
+                NoteUnauthorized(ex);
                 return;
             }
             catch (Exception ex)
@@ -138,6 +158,11 @@ public sealed class ScreenWatchService : IDisposable
             }
             catch (OperationCanceledException)
             {
+                return;
+            }
+            catch (Exception ex) when (IsUnauthorized(ex))
+            {
+                NoteUnauthorized(ex);
                 return;
             }
             catch (Exception ex)
@@ -184,6 +209,11 @@ public sealed class ScreenWatchService : IDisposable
                     await _api.UploadScreenCapturesAsync(batch.CapturedAt, frames);
                     _store.RemoveCaptureBatch(batch.CapturedAt);
                 }
+                catch (Exception ex) when (IsUnauthorized(ex))
+                {
+                    NoteUnauthorized(ex);
+                    return;
+                }
                 catch (Exception ex)
                 {
                     AppLog.Warn($"캡처 업로드 보류: {ex.Message}");
@@ -195,5 +225,32 @@ public sealed class ScreenWatchService : IDisposable
         {
             Interlocked.Exchange(ref _uploading, 0);
         }
+    }
+
+    private void NoteUnauthorized(Exception ex)
+    {
+        AppLog.Warn($"화면 감시: 로그인 세션이 만료되어 다시 읽습니다. {ex.Message}");
+        _stopped.TrySetResult();
+        try
+        {
+            _cts?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // shutting down
+        }
+    }
+
+    private static bool IsUnauthorized(Exception ex)
+    {
+        for (Exception? current = ex; current != null; current = current.InnerException)
+        {
+            if (current is HttpRequestException http && http.StatusCode == HttpStatusCode.Unauthorized)
+                return true;
+            if (current.Message.Contains("401", StringComparison.Ordinal))
+                return true;
+        }
+
+        return false;
     }
 }

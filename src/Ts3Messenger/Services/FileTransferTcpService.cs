@@ -57,6 +57,102 @@ public sealed class FileTransferTcpService
             listener.Stop();
         }
 
+        await ServeClientAsync(client, localPaths, sizes, transferId, displayName, ct);
+    }
+
+    /// <summary>
+    /// Group send: keep listening and hand the same bundle to every peer that connects.
+    /// One peer stopping does not close the listener. A missing source file still fails the send.
+    /// </summary>
+    public async Task SendToEachAsync(
+        IReadOnlyList<string> localPaths,
+        IReadOnlyList<long> sizes,
+        int port,
+        string transferId,
+        string displayName,
+        CancellationToken ct)
+    {
+        using var listener = new TcpListener(IPAddress.Any, port);
+        listener.Start();
+        using var fail = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var sends = new List<Task>();
+        TransferSourceMissingException? missing = null;
+        OperationCanceledException? cancelled = null;
+        try
+        {
+            while (!fail.IsCancellationRequested)
+            {
+                TcpClient client;
+                try
+                {
+                    using var acceptCts = CancellationTokenSource.CreateLinkedTokenSource(fail.Token);
+                    acceptCts.CancelAfter(AcceptTimeout);
+                    client = await listener.AcceptTcpClientAsync(acceptCts.Token);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    if (missing != null || sends.All(t => t.IsCompleted))
+                        break;
+                    continue;
+                }
+
+                var accepted = client;
+                sends.Add(ServeOneAsync(accepted));
+            }
+        }
+        catch (OperationCanceledException ex) when (ct.IsCancellationRequested)
+        {
+            cancelled = ex;
+        }
+        finally
+        {
+            listener.Stop();
+        }
+
+        try
+        {
+            await Task.WhenAll(sends);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+        }
+
+        if (cancelled != null)
+            throw cancelled;
+        if (missing != null)
+            throw missing;
+
+        async Task ServeOneAsync(TcpClient accepted)
+        {
+            try
+            {
+                await ServeClientAsync(accepted, localPaths, sizes, transferId, displayName, fail.Token);
+            }
+            catch (TransferSourceMissingException ex)
+            {
+                missing = ex;
+                fail.Cancel();
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+            }
+            catch (TimeoutException)
+            {
+            }
+            catch (IOException)
+            {
+            }
+        }
+    }
+
+    private async Task ServeClientAsync(
+        TcpClient client,
+        IReadOnlyList<string> localPaths,
+        IReadOnlyList<long> sizes,
+        string transferId,
+        string displayName,
+        CancellationToken ct)
+    {
         using var _ = client;
         await using var stream = client.GetStream();
         using var idle = CancellationTokenSource.CreateLinkedTokenSource(ct);

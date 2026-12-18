@@ -30,6 +30,8 @@ public static class ChatMessageTextHelper
         var fontSize = emojiOnly ? AppTypography.BubbleEmojiOnly : AppTypography.BubbleText;
         if (emojiOnly)
             return CreateEmojiText(text, fontSize);
+        if (forChatHistory && ChatEmojiHelper.ContainsEmoji(text))
+            return CreateMixedEmojiText(text, fontSize, ownMessage);
         if (UrlPattern.IsMatch(text))
             return CreateLinkedText(text, fontSize, ownMessage);
 
@@ -58,14 +60,7 @@ public static class ChatMessageTextHelper
         box.SetResourceReference(
             TextBox.ForegroundProperty,
             ownMessage ? "BubbleMineTextBrush" : "BubbleTheirsTextBrush");
-        box.PreviewMouseWheel += (_, e) =>
-        {
-            var scroll = FindParentScrollViewer(box);
-            if (scroll == null)
-                return;
-            e.Handled = true;
-            scroll.ScrollToVerticalOffset(scroll.VerticalOffset - e.Delta);
-        };
+        box.PreviewMouseWheel += (_, e) => ForwardWheel(box, e);
         return box;
     }
 
@@ -79,14 +74,7 @@ public static class ChatMessageTextHelper
             TextWrapping = TextWrapping.Wrap,
             Foreground = Brushes.Black,
         };
-        emoji.PreviewMouseWheel += (_, e) =>
-        {
-            var scroll = FindParentScrollViewer(emoji);
-            if (scroll == null)
-                return;
-            e.Handled = true;
-            scroll.ScrollToVerticalOffset(scroll.VerticalOffset - e.Delta);
-        };
+        emoji.PreviewMouseWheel += (_, e) => ForwardWheel(emoji, e);
         return emoji;
     }
 
@@ -112,15 +100,58 @@ public static class ChatMessageTextHelper
                 block.Inlines.Add(new LineBreak());
         }
 
-        block.PreviewMouseWheel += (_, e) =>
-        {
-            var scroll = FindParentScrollViewer(block);
-            if (scroll == null)
-                return;
-            e.Handled = true;
-            scroll.ScrollToVerticalOffset(scroll.VerticalOffset - e.Delta);
-        };
+        block.PreviewMouseWheel += (_, e) => ForwardWheel(block, e);
         return block;
+    }
+
+    /// <summary>
+    /// One text block for a bubble that mixes words and emoji. Emoji inlines stay black so they
+    /// paint in color. Addresses stay clickable. No per-line measure.
+    /// </summary>
+    private static FrameworkElement CreateMixedEmojiText(string text, double fontSize, bool ownMessage)
+    {
+        var block = new TextBlock
+        {
+            FontFamily = UiFont,
+            FontSize = fontSize,
+            TextWrapping = TextWrapping.Wrap,
+        };
+        block.SetResourceReference(
+            TextBlock.ForegroundProperty,
+            ownMessage ? "BubbleMineTextBrush" : "BubbleTheirsTextBrush");
+        var lines = text.Split('\n');
+        for (var i = 0; i < lines.Length; i++)
+        {
+            AppendLine(block.Inlines, lines[i], fontSize, ownMessage);
+            if (i < lines.Length - 1)
+                block.Inlines.Add(new LineBreak());
+        }
+
+        if (block.Inlines.Count == 0)
+            block.Inlines.Add(new Run(" "));
+        KeepEmojiColor(block.Inlines);
+        block.PreviewMouseWheel += (_, e) => ForwardWheel(block, e);
+        return block;
+    }
+
+    private static void KeepEmojiColor(InlineCollection inlines)
+    {
+        foreach (var inline in inlines)
+        {
+            if (inline is Emoji.Wpf.EmojiInline emoji)
+                emoji.Foreground = Brushes.Black;
+            else if (inline is Span span)
+                KeepEmojiColor(span.Inlines);
+        }
+    }
+
+    private static void ForwardWheel(DependencyObject source, MouseWheelEventArgs e)
+    {
+        var scroll = FindParentScrollViewer(source);
+        if (scroll == null)
+            return;
+        e.Handled = true;
+        scroll.ScrollToVerticalOffset(scroll.VerticalOffset - e.Delta);
     }
 
     private static ScrollViewer? FindParentScrollViewer(DependencyObject start)

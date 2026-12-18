@@ -16,12 +16,7 @@ internal static class ScreenCaptureService
         if (w < 2 || h < 2)
             throw new InvalidOperationException("캡처 영역이 너무 작습니다.");
 
-        using var bitmap = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-        using (var g = Graphics.FromImage(bitmap))
-        {
-            g.CopyFromScreen(x, y, 0, 0, new System.Drawing.Size(w, h), CopyPixelOperation.SourceCopy);
-        }
-
+        using var bitmap = GraphicsRegionCapture.TryCapture(x, y, w, h) ?? CopyWithGdi(x, y, w, h);
         var encoder = new PngBitmapEncoder();
         encoder.Frames.Add(BitmapFrame.Create(ToBitmapSource(bitmap)));
         using var stream = File.Create(outputPath);
@@ -51,6 +46,22 @@ internal static class ScreenCaptureService
         catch
         {
             return null;
+        }
+    }
+
+    private static Bitmap CopyWithGdi(int x, int y, int w, int h)
+    {
+        var bitmap = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        try
+        {
+            using var g = Graphics.FromImage(bitmap);
+            g.CopyFromScreen(x, y, 0, 0, new System.Drawing.Size(w, h), CopyPixelOperation.SourceCopy);
+            return bitmap;
+        }
+        catch
+        {
+            bitmap.Dispose();
+            throw;
         }
     }
 

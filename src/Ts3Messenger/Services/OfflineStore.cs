@@ -5,6 +5,11 @@ using Ts3Messenger.Models;
 
 namespace Ts3Messenger.Services;
 
+public sealed class HistoryImportMark
+{
+    public bool Done { get; set; }
+}
+
 public sealed class DirectorySnapshot
 {
     public UserMe Me { get; set; } = new();
@@ -20,6 +25,7 @@ public sealed class OfflineOutboxItem
     public string SenderUserId { get; set; } = "";
     public string Body { get; set; } = "";
     public DateTime SentAt { get; set; }
+    public string? MessageId { get; set; }
     public string? TransferId { get; set; }
     public string? FileName { get; set; }
     public long FileSize { get; set; }
@@ -77,7 +83,26 @@ public sealed class OfflineStore
     public List<ChatMessage> LoadRoomMessages(string roomId) =>
         ReadBin<List<ChatMessage>>(RoomFile(roomId)) ?? [];
 
+    public bool IsHistoryImportDone() =>
+        ReadBin<HistoryImportMark>("history-import.bin")?.Done == true;
+
+    public void MarkHistoryImportDone() =>
+        WriteBin("history-import.bin", new HistoryImportMark { Done = true });
+
     public void ClearRoomMessages(string roomId) => SaveRoomMessages(roomId, []);
+
+    public void PruneMessagesAtOrBefore(string roomId, DateTime clearedAtUtc)
+    {
+        lock (_gate)
+        {
+            var relative = RoomFile(roomId);
+            var list = ReadBinUnlocked<List<ChatMessage>>(relative) ?? [];
+            var before = list.Count;
+            list.RemoveAll(m => m.SentAt <= clearedAtUtc);
+            if (list.Count != before)
+                WriteBinUnlocked(relative, list);
+        }
+    }
 
     public void RemoveMessageIdFromAllRooms(IReadOnlyCollection<string> messageIds)
     {
@@ -166,9 +191,19 @@ public sealed class OfflineStore
         lock (_gate)
         {
             var list = LoadOutbox();
-            if (!string.IsNullOrEmpty(item.ClientMessageId)
-                && list.Any(x => x.ClientMessageId == item.ClientMessageId && x.Kind == item.Kind))
-                return;
+            if (!string.IsNullOrEmpty(item.ClientMessageId))
+            {
+                var same = list.FirstOrDefault(x =>
+                    x.Kind == item.Kind && x.ClientMessageId == item.ClientMessageId);
+                if (same != null)
+                {
+                    same.Body = item.Body;
+                    same.MessageId = item.MessageId;
+                    same.SentAt = item.SentAt;
+                    WriteBinUnlocked("outbox.bin", list);
+                    return;
+                }
+            }
             if (!string.IsNullOrEmpty(item.TransferId)
                 && list.Any(x => x.TransferId == item.TransferId))
                 return;
@@ -182,7 +217,17 @@ public sealed class OfflineStore
         lock (_gate)
         {
             var list = LoadOutbox();
-            list.RemoveAll(x => x.ClientMessageId == clientMessageId);
+            list.RemoveAll(x => x.Kind != "edit" && x.ClientMessageId == clientMessageId);
+            WriteBinUnlocked("outbox.bin", list);
+        }
+    }
+
+    public void RemoveOutboxEdit(string clientMessageId)
+    {
+        lock (_gate)
+        {
+            var list = LoadOutbox();
+            list.RemoveAll(x => x.Kind == "edit" && x.ClientMessageId == clientMessageId);
             WriteBinUnlocked("outbox.bin", list);
         }
     }

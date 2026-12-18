@@ -1,7 +1,7 @@
 ; Build with Inno Setup 6+. Publish first: chattingapp\scripts\publish-installer.ps1
 
 #define MyAppName "TS3 Messenger"
-#define MyAppVersion "1.0.13"
+#define MyAppVersion "1.1.5"
 #define MyAppPublisher "TS-3"
 #define MyAppExeName "Ts3Messenger.exe"
 #define MyHelperExeName "ScreenHelper.exe"

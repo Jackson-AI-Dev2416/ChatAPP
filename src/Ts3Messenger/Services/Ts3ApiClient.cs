@@ -157,11 +157,17 @@ public sealed class Ts3ApiClient : IDisposable, IScreenWatchApi
         }).ToList() ?? [];
     }
 
-    public async Task<JsonMsg> PostMessageAsync(string roomId, string body, string? clientMessageId)
+    public async Task<JsonMsg> PostMessageAsync(
+        string roomId, string body, string? clientMessageId, DateTime? sentAt = null)
     {
         using var req = new HttpRequestMessage(HttpMethod.Post, $"api/v1/chat/rooms/{roomId}/messages");
         req.Headers.Add("X-CSRF-Token", _csrf);
-        req.Content = JsonContent.Create(new { body, client_message_id = clientMessageId });
+        var sent = sentAt.HasValue
+            ? DateTime.SpecifyKind(ChatTimestamps.NormalizeUtc(sentAt.Value), DateTimeKind.Utc)
+            : (DateTime?)null;
+        req.Content = sent.HasValue
+            ? JsonContent.Create(new { body, client_message_id = clientMessageId, sent_at = sent })
+            : JsonContent.Create(new { body, client_message_id = clientMessageId });
         var res = await _http.SendAsync(req);
         await ThrowIfFailedAsync(res, "메시지 전송");
         return (await res.Content.ReadFromJsonAsync<JsonMsg>())!;

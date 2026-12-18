@@ -61,7 +61,7 @@ public static class SessionBootstrap
                 var kind = ClassifySignInFailure(ex);
                 if (kind == SignInAttemptResult.Unauthorized)
                     SessionCookieStore.Clear();
-                if (kind != SignInAttemptResult.NetworkOrServer)
+                else
                     return (kind, null);
             }
         }

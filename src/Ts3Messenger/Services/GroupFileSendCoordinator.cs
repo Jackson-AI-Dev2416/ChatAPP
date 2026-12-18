@@ -1,7 +1,8 @@
 namespace Ts3Messenger.Services;
 
 /// <summary>
-/// Group rooms: one active P2P session at a time; recipients wait in queue (plan B).
+/// Group rooms: every member can receive the same file at the same time.
+/// Recipient status is tracked so the sender shows "sent" only after each member finishes.
 /// </summary>
 internal sealed class GroupFileSendCoordinator
 {
@@ -128,6 +129,24 @@ internal sealed class GroupFileSendCoordinator
     }
 
     public void Remove(string transferId) => _queues.Remove(transferId);
+
+    public void Retarget(string fromId, string toId)
+    {
+        if (string.IsNullOrEmpty(fromId)
+            || string.IsNullOrEmpty(toId)
+            || string.Equals(fromId, toId, StringComparison.OrdinalIgnoreCase))
+            return;
+        if (!_queues.Remove(fromId, out var queue))
+            return;
+        _queues[toId] = queue;
+    }
+
+    public List<string> PendingRecipientIds(string transferId)
+    {
+        if (!_queues.TryGetValue(transferId, out var q))
+            return [];
+        return q.RecipientOrder.Where(id => NeedsDelivery(q, id)).ToList();
+    }
 
     private TransferQueue GetOrCreate(string transferId) =>
         _queues.GetOrCreate(transferId, _ => new TransferQueue());

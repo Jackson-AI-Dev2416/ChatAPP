@@ -270,7 +270,8 @@
                                               Focusable="False"
                                               CanContentScroll="True"
                                               ContextMenuOpening="OnMessageScrollContextMenuOpening"
-                                              ScrollChanged="OnMessageScrollChanged">
+                                              ScrollChanged="OnMessageScrollChanged"
+                                              PreviewMouseWheel="OnMessagePreviewMouseWheel">
                                     <ScrollViewer.Resources>
                                         <Style TargetType="ScrollBar" BasedOn="{StaticResource ChatScrollBar}"/>
                                     </ScrollViewer.Resources>

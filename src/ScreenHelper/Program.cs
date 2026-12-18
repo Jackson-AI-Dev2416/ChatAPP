@@ -34,7 +34,7 @@ while (true)
         var store = new OfflineStore(me.id);
         using var watch = new ScreenWatchService(api, store);
         watch.Start();
-        await Task.Delay(Timeout.InfiniteTimeSpan);
+        await watch.Stopped;
     }
     catch (Exception ex)
     {

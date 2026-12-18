@@ -57,6 +57,7 @@ public partial class MainWindow : Window
     private const long MaxOpenImageBytes = 30L * 1024 * 1024;
     private readonly Dictionary<string, string> _senderFilePaths = new();
     private readonly Dictionary<string, FileSendPayload> _ephemeralSendPayloads = new();
+    private readonly Dictionary<string, string> _folderSnapshotRoots = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _recipientSavePaths = new();
     private readonly Dictionary<string, string> _transferLocalPaths = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, JsonElement> _pendingFilePunches = new();
@@ -68,7 +69,11 @@ public partial class MainWindow : Window
     private bool _pendingServerRecovery;
     private bool _showMainWhenRestored;
     private bool _fileDropInProgress;
+    private int _historyImportStarted;
     private readonly HashSet<string> _selectedMessageIds = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _pendingReadIds = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, (string RoomId, string ServerId)> _serverIdsByClientId = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _retiredFileMessageIds = new(StringComparer.OrdinalIgnoreCase);
     private string? _selectionAnchorMessageId;
     private bool _messageSelectionMode;
     private DispatcherTimer? _longPressTimer;
@@ -97,6 +102,7 @@ public partial class MainWindow : Window
     private readonly Dictionary<string, (string Host, int Port)> _senderListenEndpoints = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _notifiedTransfers = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _seenIncomingMessageKeys = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, DateTime> _unreadHoldUntil = new(StringComparer.OrdinalIgnoreCase);
     private DateTime _lastBackgroundTransferResumeUtc = DateTime.MinValue;
     private static readonly TimeSpan BackgroundTransferResumeCooldown = TimeSpan.FromMinutes(10);
 
@@ -399,6 +405,7 @@ public partial class MainWindow : Window
         await _ws.ConnectAsync(wsUri, _api.CookieHeader);
         await RefreshContactsAsync();
         await ApplyClientSyncAsync();
+        await ImportMissingServerHistoryOnceAsync();
         await LoadFirstAddressBookChatAsync();
     }
 
@@ -413,6 +420,7 @@ public partial class MainWindow : Window
             await RefreshContactsAsync(scheduleTransferResume: true);
             await SyncOutboxAsync();
             await ApplyClientSyncAsync();
+            await ImportMissingServerHistoryOnceAsync();
             if (_currentRoomId != null)
                 await RecoverRoomTransfersAsync();
         });
@@ -444,13 +452,9 @@ public partial class MainWindow : Window
         await SyncOutboxAsync();
         await RefreshContactsAsync(scheduleTransferResume: true);
         await ApplyClientSyncAsync();
+        await ImportMissingServerHistoryOnceAsync();
         foreach (var roomId in _subscribedRooms.ToArray())
             await _ws.SubscribeAsync(roomId);
-        if (_currentRoomId != null)
-        {
-            var loadGen = Interlocked.Increment(ref _messageLoadGeneration);
-            _ = LoadMessagesAsync(loadGen);
-        }
 
         AppLog.Info("서버 복구: HTTP 세션·아웃박스 동기화");
         return true;
@@ -636,6 +640,7 @@ public partial class MainWindow : Window
             }
 
             vm.ApplyFrom(c);
+            ApplyServerUnread(vm, c.UnreadCount);
         }
 
         SortContactsByRecency();
@@ -688,8 +693,8 @@ public partial class MainWindow : Window
             vm.LoginId = GroupDisplayName(room);
             vm.DirectRoomId = ChatIds.NormalizeRoomId(room.Id);
             vm.CanDeleteGroup = IsGroupCreator(room.CreatedByUserId);
-            vm.UnreadCount = room.UnreadCount;
-            vm.SetPreview(room.LastMessagePreview, room.LastMessageAt, room.LastMessageMine);
+            ApplyServerUnread(vm, room.UnreadCount);
+            vm.ApplyServerPreview(room.LastMessagePreview, room.LastMessageAt, room.LastMessageMine);
         }
 
         SortContactsByRecency();
@@ -984,6 +989,7 @@ public partial class MainWindow : Window
             members.Add(new RoomMemberItem { UserId = _me.id, LoginId = _me.login_id });
             _offline.SaveMembers(created.Id, members);
             await RefreshContactsAsync();
+            NoteGroupCreated(created.Id, _me.login_id);
             var vm = _contacts.FirstOrDefault(c => c.Id.Equals(GroupContactId(created.Id), StringComparison.OrdinalIgnoreCase));
             if (vm != null)
             {
@@ -1149,7 +1155,7 @@ public partial class MainWindow : Window
                 {
                     try
                     {
-                        saved = await _api.PostMessageAsync(item.room, text, item.clientId).ConfigureAwait(false);
+                        saved = await _api.PostMessageAsync(item.room, text, item.clientId, sentAt).ConfigureAwait(false);
                     }
                     catch (Exception ex)
                     {
@@ -1653,40 +1659,28 @@ public partial class MainWindow : Window
     {
         var roomId = _currentRoomId;
         if (roomId == null) return;
-        _hasMoreOlderMessages = true;
         var local = await Task.Run(() => _offline.LoadRoomMessages(roomId)).ConfigureAwait(true);
-        List<ChatMessage> rows;
-        if (IsServerUnreachable())
-        {
-            rows = ChatLocalHistoryHelper.TakeLatestWindow(local);
-            _hasMoreOlderMessages = local.Count > rows.Count;
-        }
-        else
-        {
-            try
-            {
-                var serverPage = await _api.LoadMessagesAsync(roomId, _me.id);
-                _hasMoreOlderMessages = serverPage.Count >= ChatLocalHistoryHelper.MessagePageSize;
-                var localSlice = ChatLocalHistoryHelper.RelevantLocalSlice(local, serverPage);
-                rows = ChatLocalHistoryHelper.MergeAndSort(localSlice, serverPage);
-                var toSave = ChatLocalHistoryHelper.MergeAndSort(local, rows);
-                _ = Task.Run(() => _offline.SaveRoomMessages(roomId, toSave));
-            }
-            catch (Exception ex)
-            {
-                AppLog.Warn($"메시지 로드 실패, 로컬 이력 사용: {ex.Message}");
-                rows = ChatLocalHistoryHelper.TakeLatestWindow(local);
-                _hasMoreOlderMessages = local.Count > rows.Count;
-            }
-        }
-
         if (loadGeneration != _messageLoadGeneration || !IsUiRoomActive(roomId))
             return;
+        var rows = ChatLocalHistoryHelper.TakeLatestWindow(local);
+        var arrivedDuringLoad = _messages
+            .Where(m => ChatIds.NormalizeRoomId(m.RoomId ?? "") == ChatIds.NormalizeRoomId(roomId)
+                        && !local.Any(saved => SameIncomingMessage(saved, m.Id, m.ClientMessageId)))
+            .ToList();
+        if (arrivedDuringLoad.Count > 0)
+            rows = ChatLocalHistoryHelper.TakeLatestWindow(
+                ChatLocalHistoryHelper.MergeAndSort(rows, arrivedDuringLoad));
+        var cleaned = WithoutOrphanLocalFileCards(rows);
+        var droppedOrphanFile = cleaned.Count != rows.Count;
+        rows = cleaned;
+        _hasMoreOlderMessages = local.Count > rows.Count;
         ClearMessageSelection();
         ResetMessages(rows);
         AppLog.Info($"메시지 로드 {roomId}: {rows.Count}건 (older={_hasMoreOlderMessages})");
         ScheduleRenderMessages();
         MarkChatRendered(roomId);
+        if (droppedOrphanFile)
+            PersistCurrentRoomMessages();
         _ = MarkCurrentRoomReadIfViewingAsync();
         ScheduleOpenRoomFileMerge(roomId, loadGeneration);
     }
@@ -1694,8 +1688,6 @@ public partial class MainWindow : Window
     private async Task LoadOlderMessagesAsync()
     {
         if (_loadingOlderMessages || !_hasMoreOlderMessages || _currentRoomId == null || _messages.Count == 0)
-            return;
-        if (IsServerUnreachable())
             return;
 
         var roomId = _currentRoomId;
@@ -1707,7 +1699,7 @@ public partial class MainWindow : Window
         _preserveScrollFromBottom = true;
         try
         {
-            var olderPage = await _api.LoadMessagesBeforeAsync(roomId, _me.id, oldest.Id);
+            var olderPage = await Task.Run(() => OlderLocalPage(roomId, oldest)).ConfigureAwait(true);
             if (loadGeneration != _messageLoadGeneration || !IsUiRoomActive(roomId))
                 return;
             if (olderPage.Count == 0)
@@ -1716,11 +1708,11 @@ public partial class MainWindow : Window
                 return;
             }
 
-            _hasMoreOlderMessages = olderPage.Count >= ChatLocalHistoryHelper.MessagePageSize;
+            var localCount = await Task.Run(() => _offline.LoadRoomMessages(roomId).Count).ConfigureAwait(true);
+            _hasMoreOlderMessages = localCount > snapshot.Count + olderPage.Count;
             ClearMessageSelection();
             ResetMessages(ChatLocalHistoryHelper.MergeAndSort(olderPage, snapshot));
             ScheduleRenderMessages();
-            PersistCurrentRoomMessages();
         }
         catch (Exception ex)
         {
@@ -1729,6 +1721,49 @@ public partial class MainWindow : Window
         finally
         {
             _loadingOlderMessages = false;
+        }
+    }
+
+    private List<ChatMessage> OlderLocalPage(string roomId, ChatMessage oldest)
+    {
+        var older = _offline.LoadRoomMessages(roomId)
+            .Where(m => IsBeforeMessage(m, oldest))
+            .OrderBy(m => m.SentAt)
+            .ThenBy(m => m.Id, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (older.Count <= ChatLocalHistoryHelper.MessagePageSize)
+            return older;
+        return older.TakeLast(ChatLocalHistoryHelper.MessagePageSize).ToList();
+    }
+
+    private static bool IsBeforeMessage(ChatMessage message, ChatMessage oldest)
+    {
+        var byTime = message.SentAt.CompareTo(oldest.SentAt);
+        if (byTime != 0)
+            return byTime < 0;
+        return string.Compare(message.Id, oldest.Id, StringComparison.OrdinalIgnoreCase) < 0;
+    }
+
+    private void ApplyRoomClears(IReadOnlyList<ChatRoomClearSync> clears)
+    {
+        foreach (var clear in clears)
+        {
+            if (string.IsNullOrWhiteSpace(clear.RoomId) || string.IsNullOrWhiteSpace(clear.ClearedAt))
+                continue;
+            if (!DateTime.TryParse(
+                    clear.ClearedAt,
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.RoundtripKind,
+                    out var clearedAt))
+                continue;
+            clearedAt = ChatTimestamps.NormalizeUtc(clearedAt);
+            var roomId = ChatIds.NormalizeRoomId(clear.RoomId);
+            _offline.PruneMessagesAtOrBefore(roomId, clearedAt);
+            if (roomId != ChatIds.NormalizeRoomId(_currentRoomId ?? ""))
+                continue;
+            var removed = RemoveMessagesWhere(m => m.SentAt <= clearedAt);
+            if (removed > 0)
+                RenderMessages();
         }
     }
 
@@ -1741,24 +1776,10 @@ public partial class MainWindow : Window
             var sync = await _api.ClientSyncAsync();
             if (sync == null)
                 return;
-            _offline.ApplyClientSync(
-                sync.RoomClears.Select(c => c.RoomId).ToList(),
-                sync.HiddenMessageIds,
-                sync.HiddenTransferIds);
+            ApplyRoomClears(sync.RoomClears);
+            _offline.ApplyClientSync([], sync.HiddenMessageIds, sync.HiddenTransferIds);
             if (_currentRoomId == null)
                 return;
-            var roomId = ChatIds.NormalizeRoomId(_currentRoomId);
-            if (sync.RoomClears.Any(c => ChatIds.NormalizeRoomId(c.RoomId) == roomId))
-            {
-                _messages.Clear();
-                _senderFilePaths.Clear();
-                _recipientSavePaths.Clear();
-                _senderTransferStarted.Clear();
-                _hasMoreOlderMessages = false;
-                RenderMessages();
-                return;
-            }
-
             var hiddenMsg = new HashSet<string>(sync.HiddenMessageIds, StringComparer.OrdinalIgnoreCase);
             var hiddenXfer = new HashSet<string>(sync.HiddenTransferIds, StringComparer.OrdinalIgnoreCase);
             var removed = RemoveMessagesWhere(m =>
@@ -1771,6 +1792,124 @@ public partial class MainWindow : Window
         {
             AppLog.Warn($"클라이언트 동기화 실패: {ex.Message}");
         }
+    }
+
+    /// <summary>
+    /// One fill of server text that this PC does not already have. The marker stops it from running again.
+    /// </summary>
+    private async Task ImportMissingServerHistoryOnceAsync()
+    {
+        if (_offline.IsHistoryImportDone() || IsServerUnreachable())
+            return;
+        if (Interlocked.Exchange(ref _historyImportStarted, 1) == 1)
+            return;
+
+        var finished = false;
+        try
+        {
+            var roomIds = _contacts
+                .Select(c => c.DirectRoomId)
+                .Where(id => !string.IsNullOrWhiteSpace(id))
+                .Select(id => ChatIds.NormalizeRoomId(id!))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            foreach (var roomId in roomIds)
+            {
+                if (IsServerUnreachable())
+                    return;
+                await ImportMissingRoomHistoryAsync(roomId);
+            }
+
+            _offline.MarkHistoryImportDone();
+            finished = true;
+            AppLog.Info($"서버에만 있던 글 가져오기 완료: {roomIds.Count}개 방");
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"서버에만 있던 글 가져오기 실패: {ex.Message}");
+        }
+        finally
+        {
+            if (!finished)
+                Interlocked.Exchange(ref _historyImportStarted, 0);
+        }
+    }
+
+    private async Task ImportMissingRoomHistoryAsync(string roomId)
+    {
+        var local = await Task.Run(() => _offline.LoadRoomMessages(roomId));
+        var known = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var message in local)
+        {
+            if (!string.IsNullOrEmpty(message.Id))
+                known.Add(message.Id);
+            if (!string.IsNullOrEmpty(message.ClientMessageId))
+                known.Add(message.ClientMessageId);
+        }
+
+        var imported = new List<ChatMessage>();
+        string? beforeId = null;
+        for (var pageIndex = 0; pageIndex < 500; pageIndex++)
+        {
+            var page = beforeId == null
+                ? await _api.LoadMessagesAsync(roomId, _me.id, 100)
+                : await _api.LoadMessagesBeforeAsync(roomId, _me.id, beforeId, 100);
+            if (page.Count == 0)
+                break;
+
+            var oldest = page
+                .OrderBy(m => m.SentAt)
+                .ThenBy(m => m.Id, StringComparer.OrdinalIgnoreCase)
+                .First();
+            if (beforeId != null && string.Equals(beforeId, oldest.Id, StringComparison.OrdinalIgnoreCase))
+                break;
+
+            foreach (var message in page)
+            {
+                if (string.IsNullOrEmpty(message.Id))
+                    continue;
+                var idIsNew = known.Add(message.Id);
+                var clientAlreadyStored = !string.IsNullOrEmpty(message.ClientMessageId)
+                    && !string.Equals(message.ClientMessageId, message.Id, StringComparison.OrdinalIgnoreCase)
+                    && !known.Add(message.ClientMessageId);
+                if (!idIsNew || clientAlreadyStored)
+                    continue;
+                imported.Add(message);
+            }
+
+            if (page.Count < 100)
+                break;
+            beforeId = oldest.Id;
+        }
+
+        if (imported.Count == 0)
+            return;
+
+        var merged = ChatLocalHistoryHelper.MergeAndSort(local, imported);
+        await Task.Run(() => _offline.SaveRoomMessages(roomId, merged));
+        if (!IsUiRoomActive(roomId))
+            return;
+
+        var added = false;
+        foreach (var message in imported)
+        {
+            if (_messages.Any(existing =>
+                    string.Equals(existing.Id, message.Id, StringComparison.OrdinalIgnoreCase)
+                    || (!string.IsNullOrEmpty(message.ClientMessageId)
+                        && (string.Equals(existing.Id, message.ClientMessageId, StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(existing.ClientMessageId, message.ClientMessageId, StringComparison.OrdinalIgnoreCase)))))
+                continue;
+            _messages.Add(message);
+            added = true;
+        }
+
+        if (!added)
+            return;
+        SortMessagesByTime();
+        _hasMoreOlderMessages = merged.Count > _messages.Count;
+        ScheduleRenderMessages();
+        if (_stickToBottom)
+            ScrollMessagesToEnd();
     }
 
     private async Task BroadcastLanClientSyncAsync(string roomId, string type, string? messageId = null, string? transferId = null)
@@ -2051,6 +2190,7 @@ public partial class MainWindow : Window
     /// <summary>Local files for an outgoing transfer, or null when this PC is not the one that sent it.</summary>
     private (List<string> Paths, List<long> Sizes)? ResolveSenderBundle(string transferId, string? fileName)
     {
+        TryClaimLocalSenderTransfer(transferId, fileName);
         var state = _transferStore.GetSender(transferId);
         if (state != null && state.LocalPaths.Count > 0 && state.LocalPaths.Count == state.Sizes.Count)
             return (state.LocalPaths, state.Sizes);
@@ -2281,12 +2421,6 @@ public partial class MainWindow : Window
     {
         if (_currentRoomId == null || !IsChatRoomInView(_currentRoomId))
             return;
-        if (IsServerUnreachable())
-        {
-            if (_currentPeerId != null)
-                ZeroUnreadBadgeForPeer(_currentPeerId);
-            return;
-        }
 
         var roomId = _currentRoomId;
         var lastOther = _messages.LastOrDefault(m => !m.IsMine && !m.IsFileTransfer);
@@ -2294,8 +2428,13 @@ public partial class MainWindow : Window
         {
             try
             {
-                await _ws.MarkReadAsync(roomId, lastOther.Id);
-                await _api.MarkReadAsync(roomId, lastOther.Id);
+                var readId = ResolveServerMessageId(lastOther);
+                await SendLanReadAsync(roomId, lastOther.ClientMessageId ?? lastOther.Id);
+                if (!IsServerUnreachable() && IsServerMessageId(readId))
+                {
+                    await _ws.MarkReadAsync(roomId, readId);
+                    await _api.MarkReadAsync(roomId, readId);
+                }
             }
             catch (Exception ex)
             {
@@ -2303,7 +2442,8 @@ public partial class MainWindow : Window
             }
         }
 
-        await MarkVisibleTransfersSeenAsync(roomId);
+        if (!IsServerUnreachable())
+            await MarkVisibleTransfersSeenAsync(roomId);
         if (_currentPeerId != null)
             ZeroUnreadBadgeForPeer(_currentPeerId);
     }
@@ -2340,6 +2480,9 @@ public partial class MainWindow : Window
     private readonly HashSet<string> _imageDecodePending = new(StringComparer.OrdinalIgnoreCase);
     private bool _forceScrollToEnd = true;
     private bool _stickToBottom = true;
+    private bool _adjustingScroll;
+    private bool _scrollToEndQueued;
+    private int _scrollToEndAttempts;
 
     /// <summary>Live parts of a rendered file card, so progress ticks update it without a full re-render.</summary>
     private sealed class TransferView
@@ -2399,23 +2542,95 @@ public partial class MainWindow : Window
 
     private void OnMessageScrollChanged(object sender, ScrollChangedEventArgs e)
     {
+        if (_adjustingScroll)
+            return;
+
         if (_preserveScrollFromBottom && e.ExtentHeightChange > 0)
         {
-            MessageScroll.ScrollToVerticalOffset(Math.Max(0, MessageScroll.ScrollableHeight - _scrollAnchorFromBottom));
+            _adjustingScroll = true;
+            try
+            {
+                MessageScroll.ScrollToVerticalOffset(Math.Max(0, MessageScroll.ScrollableHeight - _scrollAnchorFromBottom));
+            }
+            finally
+            {
+                _adjustingScroll = false;
+            }
+
             _preserveScrollFromBottom = false;
             return;
         }
 
-        if (e.ExtentHeightChange != 0 || e.ViewportHeightChange != 0)
+        if (e.VerticalChange < -0.5)
+            _stickToBottom = false;
+        else if (_stickToBottom && (e.ExtentHeightChange != 0 || e.ViewportHeightChange != 0))
         {
-            if (_stickToBottom)
-                MessageScroll.ScrollToEnd();
+            ScrollMessagesToEnd();
             return;
         }
+        else if (e.VerticalChange > 0.5 && IsAtEstimatedEnd() && !IsLastMessageRealized())
+            RevealFurtherMessages();
 
-        _stickToBottom = MessageScroll.ScrollableHeight - MessageScroll.VerticalOffset <= 40;
+        if (e.ExtentHeightChange == 0 && e.ViewportHeightChange == 0)
+            _stickToBottom = IsNearRealBottom();
         if (!_loadingOlderMessages && _hasMoreOlderMessages && MessageScroll.VerticalOffset < 80)
             _ = LoadOlderMessagesAsync();
+    }
+
+    private void OnMessagePreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (e.Delta >= 0)
+            return;
+        Dispatcher.BeginInvoke(RevealIfStuckBeforeLastMessage, DispatcherPriority.Background);
+    }
+
+    private void RevealIfStuckBeforeLastMessage()
+    {
+        if (_adjustingScroll || _messages.Count == 0 || !IsAtEstimatedEnd() || IsLastMessageRealized())
+            return;
+        if (_stickToBottom)
+            ScrollMessagesToEnd();
+        else
+            RevealFurtherMessages();
+    }
+
+    private bool IsAtEstimatedEnd() =>
+        MessageScroll.ScrollableHeight - MessageScroll.VerticalOffset <= 40;
+
+    private bool IsNearRealBottom() =>
+        IsLastMessageRealized() && IsAtEstimatedEnd();
+
+    private bool IsLastMessageRealized() =>
+        _messages.Count == 0 || HighestRealizedIndex() >= _messages.Count - 1;
+
+    private int HighestRealizedIndex()
+    {
+        var highest = -1;
+        var generator = MessageList.ItemContainerGenerator;
+        for (var i = 0; i < _messages.Count; i++)
+        {
+            if (generator.ContainerFromIndex(i) != null)
+                highest = i;
+        }
+
+        return highest;
+    }
+
+    private void RevealFurtherMessages()
+    {
+        var highest = HighestRealizedIndex();
+        if (highest < 0 || highest >= _messages.Count - 1)
+            return;
+        var target = Math.Min(_messages.Count - 1, highest + 8);
+        _adjustingScroll = true;
+        try
+        {
+            MessageList.ScrollIntoView(_messages[target]);
+        }
+        finally
+        {
+            _adjustingScroll = false;
+        }
     }
 
     private void BindMessageRow(ListBoxItem container, ChatMessage message)
@@ -2507,10 +2722,33 @@ public partial class MainWindow : Window
 
     private void ScrollMessagesToEnd()
     {
-        if (_messages.Count == 0)
+        if (_messages.Count == 0 || _scrollToEndQueued)
             return;
-        MessageList.ScrollIntoView(_messages[^1]);
-        MessageScroll.ScrollToEnd();
+        _scrollToEndAttempts = 6;
+        _scrollToEndQueued = true;
+        BringTailIntoView();
+    }
+
+    private void BringTailIntoView()
+    {
+        _scrollToEndQueued = false;
+        if (_messages.Count == 0 || !_stickToBottom || _adjustingScroll)
+            return;
+        _adjustingScroll = true;
+        try
+        {
+            MessageList.ScrollIntoView(_messages[^1]);
+            MessageScroll.ScrollToEnd();
+        }
+        finally
+        {
+            _adjustingScroll = false;
+        }
+
+        if (IsLastMessageRealized() || --_scrollToEndAttempts <= 0)
+            return;
+        _scrollToEndQueued = true;
+        Dispatcher.BeginInvoke(BringTailIntoView, DispatcherPriority.Background);
     }
 
     private static bool IsSameMessageGroup(ChatMessage a, ChatMessage b) =>
@@ -4017,22 +4255,9 @@ public partial class MainWindow : Window
         {
             if (_editingMessage != null)
             {
-                try
-                {
-                    var saved = await _api.PatchMessageAsync(_currentRoomId!, _editingMessage.Id, text);
-                    ApplyMessageEdit(saved);
-                    ComposeInputHelper.Clear(ComposeBox);
-                    ClearComposeMode();
-                }
-                catch (Exception ex)
-                {
-                    AppDialog.Show(
-                        UserErrorMessages.ForUi(ex, "edit message"),
-                        "Edit failed",
-                        MessageBoxButton.OK,
-                        MessageBoxImage.Warning);
-                }
-
+                QueueMessageEdit(_editingMessage, text);
+                ComposeInputHelper.Clear(ComposeBox);
+                ClearComposeMode();
                 return;
             }
 
@@ -4158,7 +4383,8 @@ public partial class MainWindow : Window
         if (string.IsNullOrEmpty(_currentRoomId))
             return;
         var roomId = _currentRoomId;
-        var snapshot = _messages.ToList();
+        var snapshot = WithoutOrphanLocalFileCards(_messages.ToList());
+        var retired = _retiredFileMessageIds.ToArray();
         _ = Task.Run(() =>
         {
             try
@@ -4166,6 +4392,9 @@ public partial class MainWindow : Window
                 var merged = ChatLocalHistoryHelper.MergeAndSort(
                     _offline.LoadRoomMessages(roomId),
                     snapshot);
+                merged.RemoveAll(m => retired.Any(id =>
+                    string.Equals(id, m.Id, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(id, m.FileTransferId, StringComparison.OrdinalIgnoreCase)));
                 _offline.SaveRoomMessages(roomId, merged);
             }
             catch (Exception ex)
@@ -4222,7 +4451,7 @@ public partial class MainWindow : Window
         return string.IsNullOrWhiteSpace(contact?.LanIp) ? null : contact.LanIp;
     }
 
-    private async Task SendTextToRoomAsync(
+    private Task SendTextToRoomAsync(
         string roomId,
         string body,
         string clientId,
@@ -4230,20 +4459,7 @@ public partial class MainWindow : Window
         bool deferContactSort = false)
     {
         var room = ChatIds.NormalizeRoomId(roomId);
-        Ts3ApiClient.JsonMsg? saved = null;
-        if (IsHttpApiAvailable())
-        {
-            try
-            {
-                saved = await _api.PostMessageAsync(room, body, clientId);
-            }
-            catch (Exception ex)
-            {
-                AppLog.Warn($"서버 메시지 전송 실패, LAN으로 보냄: {ex.Message}");
-            }
-        }
-
-        saved ??= new Ts3ApiClient.JsonMsg
+        var saved = new Ts3ApiClient.JsonMsg
         {
             id = clientId,
             room_id = room,
@@ -4295,8 +4511,35 @@ public partial class MainWindow : Window
                 Body = body,
                 SentAt = ChatTimestamps.NormalizeUtc(saved.sent_at),
             });
-            await SendLanChatAsync(room, body, clientId, ChatTimestamps.NormalizeUtc(saved.sent_at));
+            var sentAt = ChatTimestamps.NormalizeUtc(saved.sent_at);
+            _ = SendLanChatAsync(room, body, clientId, sentAt);
+            _ = SyncOutboxAsync();
         }
+
+        return Task.CompletedTask;
+    }
+
+    private void QueueMessageEdit(ChatMessage message, string text)
+    {
+        message.Body = text;
+        message.PlainText = ChatPlaintext.Display(text);
+        message.EditedAt = DateTime.UtcNow;
+        RenderMessages();
+        if (!string.IsNullOrEmpty(_currentRoomId))
+            SetLocalContactPreview(_currentRoomId, message.PlainText, message.SentAt, mine: true);
+        SchedulePersistCurrentRoomMessages();
+        var clientId = string.IsNullOrEmpty(message.ClientMessageId) ? message.Id : message.ClientMessageId;
+        _offline.Enqueue(new OfflineOutboxItem
+        {
+            Kind = "edit",
+            RoomId = ChatIds.NormalizeRoomId(message.RoomId ?? _currentRoomId ?? ""),
+            ClientMessageId = clientId,
+            MessageId = message.Id,
+            SenderUserId = _me.id,
+            Body = text,
+            SentAt = message.SentAt,
+        });
+        _ = SyncOutboxAsync();
     }
 
     private async Task SendLanChatAsync(string roomId, string body, string clientId, DateTime sentAt)
@@ -4314,6 +4557,25 @@ public partial class MainWindow : Window
                 ClientMessageId = clientId,
                 Body = body,
                 SentAt = sentAt,
+            },
+            recipients.Count == 1 ? FallbackLanIp(recipients[0]) : null);
+    }
+
+    private async Task SendLanReadAsync(string roomId, string messageId)
+    {
+        if (_lan == null || string.IsNullOrEmpty(messageId))
+            return;
+        var recipients = RecipientsForRoom(roomId);
+        if (recipients.Count == 0)
+            return;
+        await _lan.SendToUsersAsync(
+            recipients,
+            new LanEnvelope
+            {
+                Type = "read",
+                RoomId = ChatIds.NormalizeRoomId(roomId),
+                SenderUserId = _me.id,
+                MessageId = messageId,
             },
             recipients.Count == 1 ? FallbackLanIp(recipients[0]) : null);
     }
@@ -4366,6 +4628,26 @@ public partial class MainWindow : Window
                         continue;
                     }
 
+                    if (!string.IsNullOrEmpty(item.SenderUserId)
+                        && ChatIds.NormalizeUserId(item.SenderUserId) != ChatIds.NormalizeUserId(_me.id))
+                    {
+                        if (!string.IsNullOrEmpty(item.ClientMessageId))
+                        {
+                            if (item.Kind == "edit")
+                                _offline.RemoveOutboxEdit(item.ClientMessageId);
+                            else
+                                _offline.RemoveOutboxMessage(item.ClientMessageId);
+                        }
+                        continue;
+                    }
+
+                    if (item.Kind == "edit")
+                    {
+                        if (!await SyncQueuedEditAsync(item))
+                            return;
+                        continue;
+                    }
+
                     if (string.IsNullOrEmpty(item.ClientMessageId))
                         continue;
                     if (item.Body.Length > 8000)
@@ -4375,8 +4657,16 @@ public partial class MainWindow : Window
                         continue;
                     }
 
-                    await _api.PostMessageAsync(item.RoomId, item.Body, item.ClientMessageId);
+                    var saved = await _api.PostMessageAsync(
+                        item.RoomId, item.Body, item.ClientMessageId, item.SentAt);
                     _offline.RemoveOutboxMessage(item.ClientMessageId);
+                    if (!string.IsNullOrEmpty(saved.id))
+                    {
+                        var roomId = item.RoomId;
+                        var clientId = item.ClientMessageId;
+                        var serverId = saved.id;
+                        await Dispatcher.InvokeAsync(() => AdoptServerMessageId(roomId, clientId, serverId));
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -4399,6 +4689,75 @@ public partial class MainWindow : Window
         {
             Interlocked.Exchange(ref _outboxSyncing, 0);
         }
+    }
+
+    private async Task<bool> SyncQueuedEditAsync(OfflineOutboxItem item)
+    {
+        var id = ResolveEditTargetId(item);
+        if (!IsServerMessageId(id))
+        {
+            var waitingForSend = _offline.LoadOutbox().Any(x =>
+                x.Kind == "message" && x.ClientMessageId == item.ClientMessageId);
+            if (waitingForSend)
+                return false;
+            _offline.RemoveOutboxEdit(item.ClientMessageId);
+            return true;
+        }
+
+        try
+        {
+            await _api.PatchMessageAsync(item.RoomId, id!, item.Body);
+            _offline.RemoveOutboxEdit(item.ClientMessageId);
+            return true;
+        }
+        catch (Exception ex) when (ex.Message.Contains("404", StringComparison.Ordinal))
+        {
+            AppLog.Warn($"메시지 수정 보류: {ex.Message}");
+            return false;
+        }
+    }
+
+    private string? ResolveEditTargetId(OfflineOutboxItem item)
+    {
+        if (IsServerMessageId(item.MessageId))
+            return item.MessageId;
+        var row = _offline.LoadRoomMessages(item.RoomId).FirstOrDefault(m =>
+            m.ClientMessageId == item.ClientMessageId || m.Id == item.ClientMessageId);
+        if (row != null && IsServerMessageId(row.Id))
+            return row.Id;
+        return item.MessageId;
+    }
+
+    private static bool IsServerMessageId(string? id) =>
+        !string.IsNullOrEmpty(id) && Guid.TryParse(id, out _) && id.Contains('-');
+
+    private void AdoptServerMessageId(string roomId, string clientId, string serverId)
+    {
+        if (!IsServerMessageId(serverId) || string.Equals(clientId, serverId, StringComparison.OrdinalIgnoreCase))
+            return;
+        _serverIdsByClientId[clientId] = (ChatIds.NormalizeRoomId(roomId), serverId);
+        var live = _messages.FirstOrDefault(m =>
+            string.Equals(m.ClientMessageId, clientId, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(m.Id, clientId, StringComparison.OrdinalIgnoreCase));
+        if (live != null)
+        {
+            live.Id = serverId;
+            if (live.IsMine
+                && _pendingReadIds.Remove(serverId)
+                && live.DeliveryState < MessageDeliveryState.Read)
+            {
+                live.DeliveryState = MessageDeliveryState.Read;
+                RedrawAfterDeliveryChange();
+            }
+        }
+        var cached = _offline.LoadRoomMessages(roomId);
+        var row = cached.FirstOrDefault(m =>
+            string.Equals(m.ClientMessageId, clientId, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(m.Id, clientId, StringComparison.OrdinalIgnoreCase));
+        if (row == null || string.Equals(row.Id, serverId, StringComparison.OrdinalIgnoreCase))
+            return;
+        row.Id = serverId;
+        _offline.SaveRoomMessages(roomId, cached);
     }
 
     private void OnLanPeersChanged()
@@ -4491,12 +4850,31 @@ public partial class MainWindow : Window
         var plain = ChatPlaintext.Display(body);
         var sentAt = env.SentAt == default ? DateTime.UtcNow : ChatTimestamps.NormalizeUtc(env.SentAt);
 
-        var cached = _offline.LoadRoomMessages(roomId);
-        if (cached.Any(m => m.ClientMessageId == clientId || m.Id == clientId))
+        if (roomId == ChatIds.NormalizeRoomId(_currentRoomId ?? "")
+            && _messages.Any(m => SameIncomingMessage(m, env.MessageId, clientId)))
             return;
+
+        var cached = _offline.LoadRoomMessages(roomId);
+        var savedCopy = cached.FirstOrDefault(m => SameIncomingMessage(m, env.MessageId, clientId));
+        if (savedCopy != null)
+        {
+            if (roomId == ChatIds.NormalizeRoomId(_currentRoomId ?? "")
+                && !_messages.Any(m => SameIncomingMessage(m, savedCopy.Id, savedCopy.ClientMessageId)))
+            {
+                _messages.Add(savedCopy);
+                RenderMessages();
+            }
+
+            return;
+        }
+        var storedId = clientId;
+        if (_serverIdsByClientId.TryGetValue(clientId, out var knownServer)
+            && knownServer.RoomId == roomId
+            && IsServerMessageId(knownServer.ServerId))
+            storedId = knownServer.ServerId;
         var row = new ChatMessage
         {
-            Id = clientId,
+            Id = storedId,
             RoomId = roomId,
             SenderUserId = sender,
             ClientMessageId = clientId,
@@ -4508,23 +4886,15 @@ public partial class MainWindow : Window
         };
         cached.Add(row);
         _offline.SaveRoomMessages(roomId, cached);
-        _offline.Enqueue(new OfflineOutboxItem
-        {
-            Kind = "message",
-            RoomId = roomId,
-            ClientMessageId = clientId,
-            SenderUserId = sender,
-            Body = body,
-            SentAt = sentAt,
-        });
 
         if (roomId == ChatIds.NormalizeRoomId(_currentRoomId ?? ""))
         {
-            if (_messages.Any(m => m.ClientMessageId == clientId || m.Id == clientId))
-                return;
-            _messages.Add(row);
-            SetLocalContactPreview(roomId, plain, sentAt, mine: false);
-            RenderMessages();
+            if (!_messages.Any(m => m.ClientMessageId == clientId || m.Id == clientId))
+            {
+                _messages.Add(row);
+                SetLocalContactPreview(roomId, plain, sentAt, mine: false);
+                RenderMessages();
+            }
         }
         else
         {
@@ -4532,7 +4902,7 @@ public partial class MainWindow : Window
             if (firstDelivery)
             {
                 BumpUnreadForRoom(roomId);
-                ShowIncomingMessageNotification(sender, plain);
+                NotifyIncomingChat(roomId, sender, plain);
             }
         }
 
@@ -4548,6 +4918,11 @@ public partial class MainWindow : Window
                     MessageId = clientId,
                 },
                 FallbackLanIp(sender));
+            if (IsChatRoomInView(roomId))
+            {
+                await SendLanReadAsync(roomId, clientId);
+                ZeroUnreadForRoom(roomId);
+            }
         }
     }
 
@@ -4571,28 +4946,73 @@ public partial class MainWindow : Window
     {
         var itemList = items?.ToList() ?? [];
         var recipients = RecipientsForRoom(room);
-        JsonElement doc;
-        string transferId;
-        if (IsHttpApiAvailable())
+        if (IsServerUnreachable())
         {
-            try
-            {
-                doc = await _api.CreateFileTransferAsync(room, fileName, size, mime, caption, isFolder, items);
-                transferId = doc.GetProperty("id").GetString()!;
-                await afterCreate(transferId, doc);
-                return;
-            }
-            catch (Exception ex)
-            {
-                AppLog.Warn($"서버 파일 전송 실패, LAN으로 보냄: {ex.Message}");
-            }
+            await OfferFileOnLanAsync(room, fileName, size, mime, caption, isFolder, itemList, recipients, afterCreate);
+            return;
         }
 
-        transferId = Guid.NewGuid().ToString("N");
-        doc = _lan?.BuildOutgoingTransferJson(
-            transferId, room, fileName, size, mime, caption, isFolder, itemList, recipients)
-            ?? JsonSerializer.SerializeToElement(new { id = transferId, room_id = room });
-        await afterCreate(transferId, doc);
+        var localId = Guid.NewGuid().ToString("N");
+        var localDoc = _lan?.BuildOutgoingTransferJson(
+                localId, room, fileName, size, mime, caption, isFolder, itemList, recipients)
+            ?? JsonSerializer.SerializeToElement(new { id = localId, room_id = room });
+        await afterCreate(localId, localDoc);
+        _ = RegisterFileOnServerAsync(
+            room, fileName, size, mime, caption, isFolder, itemList, recipients, localId);
+    }
+
+    private async Task RegisterFileOnServerAsync(
+        string room,
+        string fileName,
+        long size,
+        string? mime,
+        string? caption,
+        bool isFolder,
+        List<TransferItem> itemList,
+        List<string> recipients,
+        string localId)
+    {
+        try
+        {
+            var doc = await _api.CreateFileTransferAsync(room, fileName, size, mime, caption, isFolder, itemList);
+            var serverId = doc.GetProperty("id").GetString();
+            if (string.IsNullOrEmpty(serverId))
+                return;
+            await Dispatcher.InvokeAsync(() =>
+            {
+                RetargetSenderTransfer(localId, serverId);
+                UpsertFileMessage(doc);
+            });
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"서버 파일 전송 실패, LAN으로 보냄: {ex.Message}");
+            await Dispatcher.InvokeAsync(() =>
+                OfferFileOnLanAsync(room, fileName, size, mime, caption, isFolder, itemList, recipients, null, localId));
+        }
+    }
+
+    private async Task OfferFileOnLanAsync(
+        string room,
+        string fileName,
+        long size,
+        string? mime,
+        string? caption,
+        bool isFolder,
+        List<TransferItem> itemList,
+        List<string> recipients,
+        Func<string, JsonElement, Task>? afterCreate,
+        string? transferId = null)
+    {
+        transferId ??= Guid.NewGuid().ToString("N");
+        if (afterCreate != null)
+        {
+            var doc = _lan?.BuildOutgoingTransferJson(
+                    transferId, room, fileName, size, mime, caption, isFolder, itemList, recipients)
+                ?? JsonSerializer.SerializeToElement(new { id = transferId, room_id = room });
+            await afterCreate(transferId, doc);
+        }
+
         _offline.Enqueue(new OfflineOutboxItem
         {
             Kind = "file",
@@ -4608,26 +5028,99 @@ public partial class MainWindow : Window
             SentAt = DateTime.UtcNow,
             SenderUserId = _me.id,
         });
-        if (_lan != null)
+        if (_lan == null)
+            return;
+        await _lan.SendToUsersAsync(
+            recipients,
+            new LanEnvelope
+            {
+                Type = "file_offer",
+                RoomId = ChatIds.NormalizeRoomId(room),
+                SenderUserId = _me.id,
+                TransferId = transferId,
+                FileName = fileName,
+                FileSize = size,
+                Mime = mime,
+                Caption = caption,
+                IsFolder = isFolder,
+                IsSnapshot = SnapshotTransferHelper.IsSnapshotFileName(fileName),
+                Items = itemList,
+                SentAt = DateTime.UtcNow,
+            },
+            recipients.Count == 1 ? FallbackLanIp(recipients[0]) : null);
+    }
+
+    private void TryClaimLocalSenderTransfer(string serverId, string? fileName)
+    {
+        if (_transferStore.GetSender(serverId) != null || _senderFilePaths.ContainsKey(serverId))
+            return;
+        var pending = _messages.Where(m =>
+            m.IsMine
+            && IsLocalTransferId(m.FileTransferId)
+            && (fileName == null || string.Equals(m.FileName, fileName, StringComparison.OrdinalIgnoreCase)))
+            .ToList();
+        if (pending.Count != 1 || string.IsNullOrEmpty(pending[0].FileTransferId))
+            return;
+        RetargetSenderTransfer(pending[0].FileTransferId!, serverId);
+    }
+
+    private static bool IsLocalTransferId(string? id) =>
+        !string.IsNullOrEmpty(id) && Guid.TryParse(id, out _) && !id.Contains('-');
+
+    private void RetargetSenderTransfer(string fromId, string toId)
+    {
+        if (string.IsNullOrEmpty(fromId)
+            || string.IsNullOrEmpty(toId)
+            || string.Equals(fromId, toId, StringComparison.OrdinalIgnoreCase))
+            return;
+
+        void Move<T>(IDictionary<string, T> map)
         {
-            await _lan.SendToUsersAsync(
-                recipients,
-                new LanEnvelope
-                {
-                    Type = "file_offer",
-                    RoomId = ChatIds.NormalizeRoomId(room),
-                    SenderUserId = _me.id,
-                    TransferId = transferId,
-                    FileName = fileName,
-                    FileSize = size,
-                    Mime = mime,
-                    Caption = caption,
-                    IsFolder = isFolder,
-                    IsSnapshot = SnapshotTransferHelper.IsSnapshotFileName(fileName),
-                    Items = itemList,
-                    SentAt = DateTime.UtcNow,
-                },
-                recipients.Count == 1 ? FallbackLanIp(recipients[0]) : null);
+            if (!map.Remove(fromId, out var value))
+                return;
+            map[toId] = value;
+        }
+
+        Move(_senderFilePaths);
+        Move(_ephemeralSendPayloads);
+        Move(_folderSnapshotRoots);
+        Move(_transferLocalPaths);
+        Move(_transferRoomIds);
+        Move(_transferSizes);
+        Move(_transferRecipients);
+        _groupSend.Retarget(fromId, toId);
+
+        var sender = _transferStore.GetSender(fromId);
+        if (sender != null)
+        {
+            _transferStore.Remove(fromId);
+            sender.TransferId = toId;
+            _transferStore.SetSender(sender);
+        }
+
+        var message = _messages.FirstOrDefault(m =>
+            string.Equals(m.FileTransferId, fromId, StringComparison.OrdinalIgnoreCase));
+        if (message != null)
+        {
+            message.FileTransferId = toId;
+            if (string.Equals(message.Id, "file:" + fromId, StringComparison.OrdinalIgnoreCase))
+                message.Id = "file:" + toId;
+        }
+        _retiredFileMessageIds.Add(fromId);
+        _retiredFileMessageIds.Add("file:" + fromId);
+        RemoveMessagesWhere(m =>
+            string.Equals(m.FileTransferId, fromId, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(m.Id, "file:" + fromId, StringComparison.OrdinalIgnoreCase));
+        var holders = _messages.Where(m =>
+            m.IsFileTransfer
+            && string.Equals(m.FileTransferId, toId, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (holders.Count < 2)
+            return;
+        var keep = holders.FirstOrDefault(m => m.FileStatus is not ("pending" or "queued")) ?? holders[0];
+        foreach (var extra in holders)
+        {
+            if (!ReferenceEquals(extra, keep))
+                _messages.Remove(extra);
         }
     }
 
@@ -4893,6 +5386,29 @@ public partial class MainWindow : Window
         if (string.IsNullOrEmpty(room))
             return;
 
+        string? snapshotRoot = null;
+        if (bundle.IsFolder)
+        {
+            var staged = await FolderSendSnapshot.StageAsync(bundle);
+            bundle = staged.Bundle;
+            snapshotRoot = staged.Root;
+        }
+
+        try
+        {
+            await SendPreparedBundleAsync(bundle, caption, room, snapshotRoot);
+        }
+        catch
+        {
+            if (snapshotRoot != null && !_folderSnapshotRoots.ContainsValue(snapshotRoot))
+                FolderSendSnapshot.Delete(snapshotRoot);
+            throw;
+        }
+    }
+
+    private async Task SendPreparedBundleAsync(
+        OutgoingBundle bundle, string? caption, string room, string? snapshotRoot)
+    {
         var single = bundle.Items.Count == 1 && !bundle.IsFolder ? bundle.Items[0] : null;
         var isSnapshot = single != null && SnapshotTransferHelper.IsSnapshotFileName(bundle.DisplayName);
         var items = bundle.Items.Select(i => new TransferItem { Path = i.RelativePath, Size = i.Size }).ToList();
@@ -4906,6 +5422,8 @@ public partial class MainWindow : Window
             items,
             async (transferId, doc) =>
             {
+                if (snapshotRoot != null)
+                    _folderSnapshotRoots[transferId] = snapshotRoot;
                 _transferRoomIds[transferId] = ChatIds.NormalizeRoomId(room);
                 _transferStore.SetSender(new SenderTransferState
                 {
@@ -5003,7 +5521,15 @@ public partial class MainWindow : Window
                         {
                             var addedId = addedRoom.GetString();
                             if (!string.IsNullOrEmpty(addedId))
+                            {
                                 await EnsureRoomSubscribedAsync(addedId);
+                                await RefreshContactsAsync(scheduleTransferResume: false);
+                                var creator = ev.TryGetProperty("created_by_login_id", out var creatorEl)
+                                    ? creatorEl.GetString()
+                                    : null;
+                                NoteGroupCreated(addedId, string.IsNullOrWhiteSpace(creator) ? "A member" : creator);
+                                break;
+                            }
                         }
                         await RefreshContactsAsync(scheduleTransferResume: false);
                         break;
@@ -5150,15 +5676,26 @@ public partial class MainWindow : Window
             return;
         var firstDelivery = MarkIncomingMessageOnce(id, clientId);
         if (!string.IsNullOrEmpty(clientId))
+        {
             _offline.RemoveOutboxMessage(clientId);
+            AdoptServerMessageId(roomId, clientId, id);
+        }
 
         var inCurrentRoom = roomId == ChatIds.NormalizeRoomId(_currentRoomId ?? "");
-        if (inCurrentRoom)
+        if (!inCurrentRoom)
         {
-            if (_messages.Any(m =>
-                    m.Id == id
-                    || (!string.IsNullOrEmpty(clientId) && m.ClientMessageId == clientId)))
-                return;
+            StoreIncomingIfMissing(
+                roomId,
+                id,
+                clientId,
+                sender,
+                body,
+                plain,
+                ChatTimestamps.ParseJsonInstant(msg.GetProperty("sent_at")));
+        }
+        var alreadyShown = inCurrentRoom && _messages.Any(m => SameIncomingMessage(m, id, clientId));
+        if (inCurrentRoom && !alreadyShown)
+        {
             _messages.Add(new ChatMessage
             {
                 Id = id,
@@ -5205,12 +5742,64 @@ public partial class MainWindow : Window
         {
             BumpUnreadForRoom(roomId);
             ScheduleDebouncedContactsRefresh(scheduleTransferResume: false);
-            var roomContact = FindContactByRoom(roomId);
-            if (roomContact?.IsGroup == true)
-                ShowIncomingMessageNotification(roomContact.Id, plain, LookupContactLoginId(sender));
-            else
-                ShowIncomingMessageNotification(sender, plain);
+            NotifyIncomingChat(roomId, sender, plain);
         }
+    }
+
+    private static bool SameIncomingMessage(ChatMessage message, string? id, string? clientId) =>
+        MatchesMessageId(message, id) || MatchesMessageId(message, clientId);
+
+    private static bool MatchesMessageId(ChatMessage message, string? value)
+    {
+        if (string.IsNullOrEmpty(value))
+            return false;
+        return string.Equals(message.Id, value, StringComparison.OrdinalIgnoreCase)
+               || string.Equals(message.ClientMessageId, value, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void NotifyIncomingChat(string roomId, string senderUserId, string plain)
+    {
+        var roomContact = FindContactByRoom(roomId);
+        if (roomContact?.IsGroup == true)
+            ShowIncomingMessageNotification(roomContact.Id, plain, LookupContactLoginId(senderUserId));
+        else
+            ShowIncomingMessageNotification(senderUserId, plain);
+    }
+
+    private void NoteGroupCreated(string roomId, string creatorLoginId)
+    {
+        var room = ChatIds.NormalizeRoomId(roomId);
+        var id = "group-created:" + room;
+        var who = string.IsNullOrWhiteSpace(creatorLoginId) ? "A member" : creatorLoginId.Trim();
+        var text = $"{who} created the group.";
+        var at = DateTime.UtcNow;
+        var cached = _offline.LoadRoomMessages(room);
+        if (!cached.Any(m => string.Equals(m.Id, id, StringComparison.OrdinalIgnoreCase)))
+        {
+            cached.Add(new ChatMessage
+            {
+                Id = id,
+                RoomId = room,
+                Body = text,
+                PlainText = text,
+                SentAt = at,
+            });
+            _offline.SaveRoomMessages(room, cached);
+        }
+
+        SetLocalContactPreview(room, text, at, mine: false);
+        if (!IsUiRoomActive(room) || _messages.Any(m => string.Equals(m.Id, id, StringComparison.OrdinalIgnoreCase)))
+            return;
+        _messages.Add(new ChatMessage
+        {
+            Id = id,
+            RoomId = room,
+            Body = text,
+            PlainText = text,
+            SentAt = at,
+        });
+        SortMessagesByTime();
+        ScheduleRenderMessages();
     }
 
     private bool MarkIncomingMessageOnce(string? messageId, string? clientMessageId)
@@ -5231,8 +5820,113 @@ public partial class MainWindow : Window
             !string.IsNullOrEmpty(c.DirectRoomId) && ChatIds.NormalizeRoomId(c.DirectRoomId) == norm);
     }
 
+    private void ApplyServerUnread(ContactVm vm, int serverUnread)
+    {
+        if (vm.UnreadCount == 0
+            && !string.IsNullOrEmpty(vm.DirectRoomId)
+            && IsChatRoomInView(vm.DirectRoomId))
+            return;
+        if (serverUnread < vm.UnreadCount
+            && !string.IsNullOrEmpty(vm.DirectRoomId)
+            && _unreadHoldUntil.TryGetValue(ChatIds.NormalizeRoomId(vm.DirectRoomId), out var holdUntil)
+            && holdUntil > DateTime.UtcNow)
+            return;
+        vm.UnreadCount = serverUnread;
+    }
+
+    private string ResolveServerMessageId(ChatMessage message)
+    {
+        if (IsServerMessageId(message.Id))
+            return message.Id;
+        var clientId = string.IsNullOrEmpty(message.ClientMessageId) ? message.Id : message.ClientMessageId;
+        if (!string.IsNullOrEmpty(clientId)
+            && _serverIdsByClientId.TryGetValue(clientId, out var known)
+            && IsServerMessageId(known.ServerId))
+            return known.ServerId;
+        return message.Id;
+    }
+
+    private void StoreIncomingIfMissing(
+        string roomId,
+        string serverId,
+        string? clientId,
+        string sender,
+        string body,
+        string plain,
+        DateTime sentAt)
+    {
+        var cached = _offline.LoadRoomMessages(roomId);
+        var existing = cached.FirstOrDefault(m => SameIncomingMessage(m, serverId, clientId));
+        if (existing != null)
+        {
+            if (IsServerMessageId(serverId) && !IsServerMessageId(existing.Id))
+            {
+                existing.Id = serverId;
+                if (string.IsNullOrEmpty(existing.ClientMessageId))
+                    existing.ClientMessageId = clientId;
+                _offline.SaveRoomMessages(roomId, cached);
+            }
+
+            return;
+        }
+
+        cached.Add(new ChatMessage
+        {
+            Id = serverId,
+            RoomId = roomId,
+            SenderUserId = sender,
+            ClientMessageId = clientId,
+            Body = body,
+            PlainText = plain,
+            SentAt = sentAt,
+            IsMine = false,
+            DeliveryState = MessageDeliveryState.Delivered,
+        });
+        _offline.SaveRoomMessages(roomId, cached);
+    }
+
+    private List<ChatMessage> WithoutOrphanLocalFileCards(List<ChatMessage> rows)
+    {
+        var drop = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var message in rows)
+        {
+            if (!string.IsNullOrEmpty(message.Id) && _retiredFileMessageIds.Contains(message.Id))
+                drop.Add(message.Id);
+            if (!string.IsNullOrEmpty(message.FileTransferId) && _retiredFileMessageIds.Contains(message.FileTransferId))
+                drop.Add(message.Id);
+            if (!IsOrphanLocalFileCard(message) || IsLiveLocalSend(message))
+                continue;
+            var twin = rows.Any(other =>
+                !ReferenceEquals(other, message)
+                && other.IsFileTransfer
+                && other.IsMine
+                && IsServerMessageId(other.FileTransferId)
+                && ChatIds.NormalizeRoomId(other.RoomId ?? "") == ChatIds.NormalizeRoomId(message.RoomId ?? "")
+                && string.Equals(other.FileName, message.FileName, StringComparison.OrdinalIgnoreCase)
+                && Math.Abs((other.SentAt - message.SentAt).TotalSeconds) <= 8);
+            if (twin)
+                drop.Add(message.Id);
+        }
+
+        return drop.Count == 0 ? rows : rows.Where(m => !drop.Contains(m.Id)).ToList();
+    }
+
+    private bool IsLiveLocalSend(ChatMessage message)
+    {
+        var id = message.FileTransferId;
+        return !string.IsNullOrEmpty(id)
+               && (_senderFilePaths.ContainsKey(id) || _transferStore.GetSender(id) != null);
+    }
+
+    private static bool IsOrphanLocalFileCard(ChatMessage message) =>
+        message.IsFileTransfer
+        && message.IsMine
+        && IsLocalTransferId(message.FileTransferId)
+        && message.FileStatus is "pending" or "queued";
+
     private void ZeroUnreadForRoom(string roomId)
     {
+        _unreadHoldUntil.Remove(ChatIds.NormalizeRoomId(roomId));
         var contact = FindContactByRoom(roomId);
         if (contact == null || contact.UnreadCount == 0)
             return;
@@ -5246,6 +5940,7 @@ public partial class MainWindow : Window
         if (contact == null)
             return;
         contact.UnreadCount = Math.Max(1, contact.UnreadCount + 1);
+        _unreadHoldUntil[ChatIds.NormalizeRoomId(roomId)] = DateTime.UtcNow.AddSeconds(8);
         UpdateTaskbarBadge();
     }
 
@@ -5286,7 +5981,7 @@ public partial class MainWindow : Window
 
     private void ApplyPeerReadReceiptUpTo(string pivotMessageId)
     {
-        var pivot = _messages.FirstOrDefault(x => x.Id == pivotMessageId);
+        var pivot = FindMessage(pivotMessageId);
         if (pivot == null)
         {
             UpdateDelivery(pivotMessageId, MessageDeliveryState.Read);
@@ -5312,12 +6007,23 @@ public partial class MainWindow : Window
 
     private void UpdateDelivery(string messageId, MessageDeliveryState state)
     {
-        var m = _messages.FirstOrDefault(x => x.Id == messageId);
-        if (m == null || !m.IsMine || state <= m.DeliveryState)
+        var m = FindMessage(messageId);
+        if (m == null || !m.IsMine)
+        {
+            if (m == null && state == MessageDeliveryState.Read)
+                _pendingReadIds.Add(messageId);
+            return;
+        }
+        if (state <= m.DeliveryState)
             return;
         m.DeliveryState = state;
         RedrawAfterDeliveryChange();
     }
+
+    private ChatMessage? FindMessage(string messageId) =>
+        _messages.FirstOrDefault(x =>
+            string.Equals(x.Id, messageId, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(x.ClientMessageId, messageId, StringComparison.OrdinalIgnoreCase));
 
     private void RedrawAfterDeliveryChange()
     {
@@ -5394,28 +6100,51 @@ public partial class MainWindow : Window
             await StartSenderTransferAsync(id, fileName);
         else if (!isMine && !isSnapshot && status == "accepted" && IsUiRoomActive(normRoom))
             await EnsureIncomingBundleReceivingAsync(id, normRoom);
-        if (isMine && status is "completed" or "failed" or "cancelled" or "rejected")
+        if (isMine && status is "cancelled" or "rejected")
             CleanupSenderTransfer(id);
-        if (isMine && _groupSend.IsGroupTransfer(id) && _groupSend.AllRecipientsCompleted(id))
+        else if (isMine && status is "completed" or "failed")
+        {
+            if (!_groupSend.IsGroupTransfer(id) || _groupSend.AllRecipientsCompleted(id))
+                CleanupSenderTransfer(id);
+        }
+
+        if (isMine && _groupSend.IsGroupTransfer(id))
         {
             var sent = _messages.FirstOrDefault(m => m.FileTransferId == id);
-            if (sent != null)
+            if (sent != null
+                && (sent.FileStatus is not ("pending" or "queued") || _groupSend.AllRecipientsCompleted(id)))
                 ApplySenderGroupSendUi(sent, id);
         }
     }
 
     private void ApplyGroupRecipientQueueState(string transferId)
     {
-        if (!_groupSend.IsGroupTransfer(transferId))
+        // Members receive together, so a later member is not put back to waiting.
+    }
+
+    /// <summary>
+    /// The sender draws a card with a local id, then the server answers with a different id.
+    /// Keep that first card instead of adding a second one.
+    /// </summary>
+    private void AdoptLocalSenderCard(RoomFileTransfer t)
+    {
+        if (IsLocalTransferId(t.Id))
             return;
-        var m = _messages.FirstOrDefault(x => x.FileTransferId == transferId);
-        if (m == null || m.IsMine)
+        if (t.SenderUserId != ChatIds.NormalizeUserId(_me.id))
             return;
-        if (m.FileStatus is "completed" or "failed" or "cancelled" or "rejected" or "in_progress")
+        var room = ChatIds.NormalizeRoomId(t.RoomId);
+        var localPending = _messages.Where(m =>
+            m.IsMine
+            && m.IsFileTransfer
+            && IsLocalTransferId(m.FileTransferId)
+            && ChatIds.NormalizeRoomId(m.RoomId ?? "") == room).ToList();
+        var named = localPending
+            .Where(m => string.Equals(m.FileName, t.FileName, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        var match = named.Count == 1 ? named[0] : localPending.Count == 1 ? localPending[0] : null;
+        if (string.IsNullOrEmpty(match?.FileTransferId))
             return;
-        var position = _groupSend.QueuePosition(transferId, _me.id);
-        if (position is > 1)
-            m.FileStatus = "queued";
+        RetargetSenderTransfer(match.FileTransferId, t.Id);
     }
 
     private void UpsertFileMessage(
@@ -5428,11 +6157,19 @@ public partial class MainWindow : Window
         var t = TransferJson.Parse(transfer, fallbackRoomId ?? _currentRoomId);
         if (string.IsNullOrEmpty(t.Id))
             return;
+        AdoptLocalSenderCard(t);
         RememberTransferMeta(t);
         var transferId = t.Id;
         var isMine = t.SenderUserId == ChatIds.NormalizeUserId(_me.id);
         var row = TransferJson.RowForViewer(t, _me.id, isMine);
         var status = statusOverride ?? ViewerStatus(t, row);
+        if (isMine && _groupSend.IsGroupTransfer(transferId))
+        {
+            if (_groupSend.AllRecipientsCompleted(transferId))
+                status = "completed";
+            else if (status is "completed" or "failed")
+                status = "in_progress";
+        }
         if (status == "expired")
             status = "pending";
         var isSnapshot = SnapshotTransferHelper.IsSnapshotFileName(t.FileName);
@@ -5526,27 +6263,10 @@ public partial class MainWindow : Window
         if (string.IsNullOrEmpty(punchRoom))
             return;
 
-        if (_groupSend.IsGroupTransfer(transferId) && _groupSend.AllRecipientsCompleted(transferId))
+        if (_groupSend.IsGroupTransfer(transferId) && !_groupSend.AnyPending(transferId))
             return;
 
         string? punchTarget = null;
-        if (_groupSend.IsGroupTransfer(transferId))
-        {
-            if (!_groupSend.AnyPending(transferId))
-                return;
-            punchTarget = _groupSend.BeginNextSession(transferId);
-            if (punchTarget == null)
-            {
-                if (_senderTransferStarted.Contains(transferId)
-                    && _senderListenEndpoints.TryGetValue(transferId, out var busy))
-                {
-                    var active = _groupSend.ActiveRecipient(transferId);
-                    await SendFilePunchUnicastAsync(punchRoom, transferId, busy.Host, busy.Port, active);
-                }
-
-                return;
-            }
-        }
 
         var bundle = ResolveSenderBundle(transferId, fileName);
         if (bundle == null)
@@ -5569,7 +6289,13 @@ public partial class MainWindow : Window
         if (!_senderTransferStarted.Add(transferId))
         {
             if (_senderListenEndpoints.TryGetValue(transferId, out var open))
-                await SendFilePunchUnicastAsync(punchRoom, transferId, open.Host, open.Port, punchTarget);
+            {
+                if (_groupSend.IsGroupTransfer(transferId))
+                    await PunchGroupRecipientsAsync(punchRoom, transferId, open.Host, open.Port);
+                else
+                    await SendFilePunchUnicastAsync(punchRoom, transferId, open.Host, open.Port, punchTarget);
+            }
+
             return;
         }
 
@@ -5588,7 +6314,10 @@ public partial class MainWindow : Window
             var sessionOk = false;
             try
             {
-                await _fileTcp.SendBundleAsync(paths, sizes, port, transferId, displayName, sendCts.Token);
+                if (_groupSend.IsGroupTransfer(transferId))
+                    await _fileTcp.SendToEachAsync(paths, sizes, port, transferId, displayName, sendCts.Token);
+                else
+                    await _fileTcp.SendBundleAsync(paths, sizes, port, transferId, displayName, sendCts.Token);
                 sessionOk = true;
                 await Dispatcher.InvokeAsync(() =>
                 {
@@ -5630,7 +6359,9 @@ public partial class MainWindow : Window
                     _senderTransferStarted.Remove(transferId);
                     _senderListenEndpoints.Remove(transferId);
 
-                    if (_groupSend.IsGroupTransfer(transferId) && _groupSend.AnyPending(transferId))
+                    if (_groupSend.IsGroupTransfer(transferId)
+                        && !_userCancelledTransfers.Contains(transferId)
+                        && _groupSend.AnyPending(transferId))
                         await StartSenderTransferAsync(transferId, capturedFileName);
                 });
                 sendCts.Dispose();
@@ -5638,7 +6369,23 @@ public partial class MainWindow : Window
         });
 
         await Task.Delay(80);
-        await SendFilePunchUnicastAsync(punchRoom, transferId, host, port, capturedTarget);
+        if (_groupSend.IsGroupTransfer(transferId))
+            await PunchGroupRecipientsAsync(punchRoom, transferId, host, port);
+        else
+            await SendFilePunchUnicastAsync(punchRoom, transferId, host, port, capturedTarget);
+    }
+
+    private async Task PunchGroupRecipientsAsync(string room, string transferId, string host, int port)
+    {
+        var targets = _groupSend.PendingRecipientIds(transferId);
+        if (targets.Count == 0)
+            targets = _transferRecipients.GetValueOrDefault(transferId) ?? RecipientsForRoom(room);
+        foreach (var userId in targets.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            if (string.IsNullOrWhiteSpace(userId))
+                continue;
+            await SendFilePunchUnicastAsync(room, transferId, host, port, userId);
+        }
     }
 
     private void ApplySenderAfterSession(string transferId, IReadOnlyList<string> paths)
@@ -5769,6 +6516,8 @@ public partial class MainWindow : Window
         _senderListenEndpoints.Remove(transferId);
         if (_ephemeralSendPayloads.Remove(transferId, out var payload))
             payload.Dispose();
+        if (_folderSnapshotRoots.Remove(transferId, out var snapshotRoot))
+            FolderSendSnapshot.Delete(snapshotRoot);
     }
 
     private void PersistSentSnapshotIfNeeded(string transferId)
@@ -6020,6 +6769,13 @@ public partial class MainWindow : Window
             OnPropertyChanged(nameof(PreviewTime));
         }
 
+        public void ApplyServerPreview(string? text, DateTime? at, bool mine)
+        {
+            if (_previewAt is { } local && (at == null || at <= local))
+                return;
+            SetPreview(text, at, mine);
+        }
+
         public string? DirectRoomId { get; set; }
 
         public int UnreadCount
@@ -6054,7 +6810,7 @@ public partial class MainWindow : Window
             };
             vm.LoginId = string.IsNullOrWhiteSpace(room.Name) ? "Group" : room.Name.Trim();
             vm.UnreadCount = room.UnreadCount;
-            vm.SetPreview(room.LastMessagePreview, room.LastMessageAt, room.LastMessageMine);
+            vm.ApplyServerPreview(room.LastMessagePreview, room.LastMessageAt, room.LastMessageMine);
             return vm;
         }
 
@@ -6062,6 +6818,7 @@ public partial class MainWindow : Window
         {
             var vm = new ContactVm { Id = c.Id };
             vm.ApplyFrom(c);
+            vm.UnreadCount = c.UnreadCount;
             return vm;
         }
 
@@ -6072,8 +6829,7 @@ public partial class MainWindow : Window
             LanIp = c.Online ? c.LanIp : null;
             if (!string.IsNullOrEmpty(c.DirectRoomId))
                 DirectRoomId = c.DirectRoomId;
-            UnreadCount = c.UnreadCount;
-            SetPreview(c.LastMessagePreview, c.LastMessageAt, c.LastMessageMine);
+            ApplyServerPreview(c.LastMessagePreview, c.LastMessageAt, c.LastMessageMine);
         }
     }
 }

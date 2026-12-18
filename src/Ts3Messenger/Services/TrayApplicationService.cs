@@ -100,13 +100,29 @@ public sealed class TrayApplicationService : IDisposable
             // optional
         }
 
+        var notify = _notify;
+        if (notify == null)
+            return;
+
+        // The badge switches the tray icon first. A balloon posted in that same
+        // turn is dropped, so the first message after an empty chat stays silent.
+        var app = System.Windows.Application.Current;
+        if (app == null)
+        {
+            ShowBalloon(notify, title, body);
+            return;
+        }
+
+        app.Dispatcher.BeginInvoke(
+            System.Windows.Threading.DispatcherPriority.ApplicationIdle,
+            new Action(() => ShowBalloon(notify, title, body)));
+    }
+
+    private static void ShowBalloon(NotifyIcon notify, string title, string body)
+    {
         try
         {
-            _notify?.ShowBalloonTip(
-                5000,
-                title,
-                body,
-                ToolTipIcon.Info);
+            notify.ShowBalloonTip(5000, title, body, ToolTipIcon.Info);
         }
         catch (Exception ex)
         {
